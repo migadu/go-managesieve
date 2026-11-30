@@ -1,16 +1,25 @@
-// Package managesieveclient is a minimal ManageSieve (RFC 5804) client for
-// connecting to an upstream ManageSieve server. It is intended for proxy
-// front-ends: after connecting, (optionally) upgrading via STARTTLS and
-// authenticating, the caller takes over the raw connection and buffered
-// reader to relay bytes bidirectionally between the downstream client and
-// this upstream connection.
+// Package managesieveclient is a ManageSieve (RFC 5804) client. It connects,
+// upgrades with STARTTLS, authenticates with SASL PLAIN, and manages the
+// account's scripts: ListScripts, GetScript, PutScript, CheckScript,
+// SetActive, DeleteScript, RenameScript and HaveSpace.
+//
+// A proxy front-end can instead take over the connection once authenticated:
+// Conn and Reader give the raw connection and its buffered reader, to relay
+// bytes between the downstream client and this upstream connection.
 //
 // All network operations honour both the deadline and the cancellation of
 // the context passed to them: a deadline is applied to the socket, and a
-// cancellation forces the in-flight read/write to unblock immediately. After
-// a cancellation the Client is no longer usable and must be Closed. Line
-// reads are bounded by Options.MaxLineLength; capability blocks by
-// Options.MaxCapabilityLines.
+// cancellation forces the in-flight read/write to unblock immediately. Line
+// reads are bounded by Options.MaxLineLength, capability blocks by
+// Options.MaxCapabilityLines, and every string the server sends by
+// Options.MaxStringSize.
+//
+// A command that fails in any way but a NO from the server leaves the client
+// out of step with it: the reply may be partly read, or still on its way. The
+// client then closes the connection, and every later command returns the
+// error that closed it. A cancelled context does the same.
+//
+// A Client is not safe for concurrent use.
 package managesieveclient
 
 import (
@@ -19,12 +28,12 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/migadu/go-managesieve/managesieve"
 )
 
 // Options configures a Client.
@@ -47,21 +56,45 @@ type Options struct {
 	// misbehaving server cannot grow the result without limit. Default 64.
 	MaxCapabilityLines int
 
+	// MaxStringSize bounds the decoded length of a string the server sends:
+	// a script GetScript reads, a script name, a capability value, the text
+	// of a response. A literal longer than this is refused before any of its
+	// octets are read. Default 1 MiB.
+	MaxStringSize int
+
+	// MaxScripts bounds the number of scripts ListScripts accepts. Default
+	// 1024.
+	MaxScripts int
+
 	// Dialer, when set, establishes the TCP connection. Use it to bind a
 	// source address, set keep-alive, emit PROXY-protocol via a custom
 	// DialContext, etc. Default: &net.Dialer{}.
 	Dialer *net.Dialer
+
+	// Debug, when set, receives a trace of the exchange, one Write for each
+	// line: "C: " and the line for one sent, "S: " and the line for one
+	// received. The credentials AuthenticatePlain sends are traced as
+	// [REDACTED], and the octets of a literal, sent or received, as their
+	// number. A line sent with Cmd is traced as it is.
+	Debug io.Writer
 }
 
 // Client is a ManageSieve client connection.
 type Client struct {
-	conn     net.Conn
-	reader   *bufio.Reader
-	writer   *bufio.Writer
-	maxLine  int
-	maxCaps  int
-	caps     map[string]string
-	greeting string
+	conn       net.Conn
+	reader     *bufio.Reader
+	writer     *bufio.Writer
+	maxLine    int
+	maxCaps    int
+	maxString  int
+	maxScripts int
+	debug      io.Writer
+	caps       map[string]string
+	greeting   string
+
+	// err is set once the connection is closed: the error that closed it,
+	// returned by every later command.
+	err error
 
 	// deadlineMu serialises per-operation deadline arming against the
 	// guard's cancellation poisoning: once poisoned is set, no later arm may
@@ -71,14 +104,44 @@ type Client struct {
 	poisoned   bool
 }
 
-// ProtocolError reports an unexpected (non-"OK") response from the server.
+// ProtocolError reports a response other than the one expected: a NO or a BYE,
+// or a line that is no response to the command at all.
 type ProtocolError struct {
 	// Response is the offending server response line.
 	Response string
+
+	// Status is "NO" or "BYE", or "" for a line that is not a status
+	// response.
+	Status string
+
+	// Code is the name of the response code (RFC 5804 §1.3), upper-cased,
+	// such as "NONEXISTENT", "TRYLATER" or "QUOTA/MAXSIZE"; "" for none.
+	Code string
+
+	// Message is the human-readable text of the response, unquoted, and read
+	// from its literal when the server sent one; "" for none.
+	Message string
 }
 
 func (e *ProtocolError) Error() string {
-	return "managesieveclient: unexpected response: " + e.Response
+	if e.Status == "" {
+		return "managesieveclient: unexpected response: " + e.Response
+	}
+	s := "managesieveclient: " + e.Status
+	if e.Code != "" {
+		s += " (" + e.Code + ")"
+	}
+	if e.Message != "" {
+		s += ": " + e.Message
+	}
+	return s
+}
+
+// isNo reports whether err is a NO the server completed: the one failure
+// that leaves the session usable.
+func isNo(err error) bool {
+	var perr *ProtocolError
+	return errors.As(err, &perr) && perr.Status == "NO"
 }
 
 // Dial connects to addr, completes the greeting (and, when configured, the
@@ -109,6 +172,14 @@ func NewClient(ctx context.Context, rawConn net.Conn, opts Options) (*Client, er
 	if maxCaps <= 0 {
 		maxCaps = 64
 	}
+	maxString := opts.MaxStringSize
+	if maxString <= 0 {
+		maxString = 1 << 20
+	}
+	maxScripts := opts.MaxScripts
+	if maxScripts <= 0 {
+		maxScripts = 1024
+	}
 
 	conn := rawConn
 
@@ -126,11 +197,14 @@ func NewClient(ctx context.Context, rawConn net.Conn, opts Options) (*Client, er
 	}
 
 	c := &Client{
-		conn:    conn,
-		reader:  bufio.NewReader(conn),
-		writer:  bufio.NewWriter(conn),
-		maxLine: maxLine,
-		maxCaps: maxCaps,
+		conn:       conn,
+		reader:     bufio.NewReader(conn),
+		writer:     bufio.NewWriter(conn),
+		maxLine:    maxLine,
+		maxCaps:    maxCaps,
+		maxString:  maxString,
+		maxScripts: maxScripts,
+		debug:      opts.Debug,
 	}
 
 	// Make the greeting read and any STARTTLS upgrade interruptible by ctx
@@ -179,8 +253,15 @@ func (c *Client) Conn() net.Conn { return c.conn }
 // raw conn so no server data is lost.
 func (c *Client) Reader() *bufio.Reader { return c.reader }
 
-// Close closes the underlying connection.
-func (c *Client) Close() error { return c.conn.Close() }
+// Close closes the underlying connection. It returns nil when the client
+// closed it already, after a command that left it out of step.
+func (c *Client) Close() error {
+	if c.err != nil {
+		return nil
+	}
+	c.err = net.ErrClosed
+	return c.conn.Close()
+}
 
 // SetDeadline sets the read/write deadline on the underlying connection. Pass
 // the zero Time to clear deadlines before entering a relay.
@@ -188,41 +269,45 @@ func (c *Client) SetDeadline(t time.Time) error { return c.conn.SetDeadline(t) }
 
 // Capability issues CAPABILITY and returns the refreshed capability map.
 func (c *Client) Capability(ctx context.Context) (map[string]string, error) {
-	defer c.guard(ctx)()
-	if err := c.writeCmd(ctx, "CAPABILITY"); err != nil {
-		return nil, err
-	}
-	if err := c.readCapabilityBlock(ctx); err != nil {
+	err := c.do(ctx, func() error {
+		if err := c.send(ctx, newCommand("CAPABILITY")); err != nil {
+			return err
+		}
+		return c.readCapabilityBlock(ctx)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return c.Capabilities(), nil
 }
 
+// StartTLS upgrades the connection with STARTTLS (RFC 5804 §2.2) and reads
+// the capabilities the server advertises over TLS, which replace those it
+// advertised before. The server's certificate is verified as cfg says. Use
+// it to upgrade only when the greeting offers STARTTLS; Options.STARTTLS
+// upgrades on every connection.
+func (c *Client) StartTLS(ctx context.Context, cfg *tls.Config) error {
+	return c.do(ctx, func() error { return c.startTLS(ctx, cfg) })
+}
+
 // AuthenticatePlain authenticates with SASL PLAIN, sending the initial
 // response on the AUTHENTICATE line. identity may be empty (the common case);
 // a proxy impersonating a user via master credentials passes the target user
-// as identity.
+// as identity. Credentials the server refuses are a *ProtocolError with
+// Status "NO".
 func (c *Client) AuthenticatePlain(ctx context.Context, identity, username, password string) error {
-	defer c.guard(ctx)()
 	payload := identity + "\x00" + username + "\x00" + password
 	enc := base64.StdEncoding.EncodeToString([]byte(payload))
-	if err := c.writeCmd(ctx, `AUTHENTICATE "PLAIN" `+managesieve.Quote(enc)); err != nil {
-		return err
-	}
-	status, err := c.readLine(ctx)
-	if err != nil {
-		return err
-	}
-	if !isOK(status) {
-		return &ProtocolError{Response: status}
-	}
-	return nil
+	return c.simple(ctx, newCommand(`AUTHENTICATE "PLAIN"`).secret(enc))
 }
 
 // Cmd sends a single command line and returns the server's single-line
 // response verbatim (including "OK"/"NO"/"BYE"). It does not read
 // capability blocks or literals; use Reader for those.
 func (c *Client) Cmd(ctx context.Context, line string) (string, error) {
+	if c.err != nil {
+		return "", c.err
+	}
 	defer c.guard(ctx)()
 	if err := c.writeCmd(ctx, line); err != nil {
 		return "", err
@@ -232,17 +317,38 @@ func (c *Client) Cmd(ctx context.Context, line string) (string, error) {
 
 // Logout sends LOGOUT and expects "OK".
 func (c *Client) Logout(ctx context.Context) error {
-	status, err := c.Cmd(ctx, "LOGOUT")
-	if err != nil {
-		return err
-	}
-	if !isOK(status) {
-		return &ProtocolError{Response: status}
-	}
-	return nil
+	return c.simple(ctx, newCommand("LOGOUT"))
 }
 
 // --- internal helpers ---
+
+// do runs exchange, one command and its answer, bounded by ctx. Any failure
+// but a NO the server completed closes the connection: the client is out of
+// step with the server, and later commands return the error.
+func (c *Client) do(ctx context.Context, exchange func() error) error {
+	if c.err != nil {
+		return c.err
+	}
+	defer c.guard(ctx)()
+	err := exchange()
+	if err != nil && !isNo(err) {
+		c.fail(err)
+	}
+	return err
+}
+
+// fail closes the connection after err.
+func (c *Client) fail(err error) {
+	c.err = fmt.Errorf("managesieveclient: connection closed after an earlier error: %w", err)
+	c.conn.Close()
+}
+
+// trace writes one line to Options.Debug.
+func (c *Client) trace(prefix, line string) {
+	if c.debug != nil {
+		c.debug.Write([]byte(prefix + line + "\n"))
+	}
+}
 
 // guard makes the current operation interruptible by ctx *cancellation* (a
 // ctx *deadline* is already applied to the socket by readLine/writeCmd): if
@@ -320,15 +426,11 @@ func (c *Client) armWriteDeadline(ctx context.Context) {
 }
 
 func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
-	if err := c.writeCmd(ctx, "STARTTLS"); err != nil {
+	if err := c.send(ctx, newCommand("STARTTLS")); err != nil {
 		return err
 	}
-	status, err := c.readLine(ctx)
-	if err != nil {
+	if err := c.readDone(ctx); err != nil {
 		return err
-	}
-	if !isOK(status) {
-		return &ProtocolError{Response: status}
 	}
 
 	tconn := tls.Client(c.conn, cfg)
@@ -361,92 +463,26 @@ func (c *Client) readCapabilityBlock(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if isOK(line) {
+		if isStatusLine(line) {
+			if err := c.readStatus(ctx, line); err != nil {
+				return err
+			}
 			c.caps = caps
 			c.greeting = line
 			return nil
 		}
-		if isStatus(line, "NO") || isStatus(line, "BYE") {
-			return &ProtocolError{Response: line}
+		name, value, err := c.readCapability(ctx, line)
+		if err != nil {
+			return err
 		}
-		name, value := parseCapabilityLine(line)
 		if name != "" {
 			caps[strings.ToUpper(name)] = value
 		}
 	}
 }
 
-// parseCapabilityLine splits a capability line into its (unquoted) name and
-// optional (unquoted) value.
-func parseCapabilityLine(line string) (name, value string) {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return "", ""
-	}
-	if line[0] != '"' {
-		// Non-quoted single token (lenient).
-		parts := strings.SplitN(line, " ", 2)
-		if len(parts) == 2 {
-			return parts[0], unquote(strings.TrimSpace(parts[1]))
-		}
-		return parts[0], ""
-	}
-	// Quoted name, optionally followed by a quoted value.
-	end := closingQuote(line)
-	if end < 0 {
-		return "", ""
-	}
-	name = unquote(line[:end+1])
-	rest := strings.TrimSpace(line[end+1:])
-	if rest == "" {
-		return name, ""
-	}
-	return name, unquote(rest)
-}
-
-// closingQuote returns the index of the unescaped closing quote of a quoted
-// string starting at index 0, or -1.
-func closingQuote(s string) int {
-	escaped := false
-	for i := 1; i < len(s); i++ {
-		if escaped {
-			escaped = false
-			continue
-		}
-		switch s[i] {
-		case '\\':
-			escaped = true
-		case '"':
-			return i
-		}
-	}
-	return -1
-}
-
-// unquote removes surrounding quotes and backslash escapes, passing
-// non-quoted strings through unchanged.
-func unquote(s string) string {
-	if len(s) < 2 || s[0] != '"' || s[len(s)-1] != '"' {
-		return s
-	}
-	inner := s[1 : len(s)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	escaped := false
-	for i := 0; i < len(inner); i++ {
-		if escaped {
-			b.WriteByte(inner[i])
-			escaped = false
-		} else if inner[i] == '\\' {
-			escaped = true
-		} else {
-			b.WriteByte(inner[i])
-		}
-	}
-	return b.String()
-}
-
 func (c *Client) writeCmd(ctx context.Context, line string) error {
+	c.trace("C: ", line)
 	c.armWriteDeadline(ctx)
 	if _, err := c.writer.WriteString(line + "\r\n"); err != nil {
 		return err
@@ -455,6 +491,12 @@ func (c *Client) writeCmd(ctx context.Context, line string) error {
 }
 
 func (c *Client) readLine(ctx context.Context) (string, error) {
+	return c.readLineLimit(ctx, c.maxLine)
+}
+
+// readLineLimit reads a line of at most limit octets, without its line
+// break.
+func (c *Client) readLineLimit(ctx context.Context, limit int) (string, error) {
 	c.armReadDeadline(ctx)
 	var line []byte
 	for {
@@ -462,19 +504,16 @@ func (c *Client) readLine(ctx context.Context) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		line = append(line, chunk...)
-		if len(line) > c.maxLine {
+		if len(line)+len(chunk) > limit {
 			return "", errors.New("managesieveclient: response line too long")
 		}
+		line = append(line, chunk...)
 		if !isPrefix {
 			break
 		}
 	}
+	c.trace("S: ", string(line))
 	return string(line), nil
-}
-
-func isOK(line string) bool {
-	return isStatus(line, "OK")
 }
 
 // isStatus reports whether line is a status response with the given code
