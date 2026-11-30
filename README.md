@@ -1,7 +1,7 @@
 # go-managesieve
 
 A dependency-free ManageSieve (RFC 5804) server library for Go, with a
-matching minimal client for proxy front-ends. You implement a single `Session`
+matching client. You implement a single `Session`
 interface for storage, authentication, and Sieve validation; the library
 handles the wire protocol, the RFC 5804 state machine, quoted strings and
 `{N}`/`{N+}` literals, SASL PLAIN framing, STARTTLS, timeouts, and abuse
@@ -33,7 +33,7 @@ Requires Go 1.25 or newer.
 | --- | --- |
 | [`managesieve`](./managesieve) | Shared wire types and helpers (`ScriptInfo`, `Capability`, `Quote`, `ValidateScriptName`, SIEVE extension lists). |
 | [`managesieveserver`](./managesieveserver) | The server: `Server`, `Options`, the `Session` interface, `Conn`, `Error`. |
-| [`managesieveclient`](./managesieveclient) | Minimal client for proxy front-ends. |
+| [`managesieveclient`](./managesieveclient) | The client: STARTTLS, SASL PLAIN and every script command, for applications and proxy front-ends. |
 | [`managesievemem`](./managesievemem) | Concurrency-safe in-memory script store implementing `Session`; for tests and local dev. |
 
 ## Quick start
@@ -83,6 +83,35 @@ with `managesieve.Quote` —
 this gives hosts byte-exact control over their responses. With
 `Options.StrictSessionErrors` set, plain (non-`*Error`) errors are masked as
 `NO "internal error"` so backend error strings can never leak to clients.
+
+## Client
+
+```go
+c, err := managesieveclient.Dial(ctx, "sieve.example.com:4190", managesieveclient.Options{})
+if err != nil {
+	return err
+}
+defer c.Close()
+if err := c.StartTLS(ctx, &tls.Config{ServerName: "sieve.example.com"}); err != nil {
+	return err
+}
+if err := c.AuthenticatePlain(ctx, "", "alice@example.com", "s3cret"); err != nil {
+	return err
+}
+if err := c.PutScript(ctx, "main", "keep;\n"); err != nil {
+	return err // a script the server refuses is a *ProtocolError, Status "NO"
+}
+if err := c.SetActive(ctx, "main"); err != nil {
+	return err
+}
+```
+
+Every string the server sends is bounded by `Options.MaxStringSize`, and a
+literal past it is refused before it is read. The client closes the connection
+after an I/O or framing error or a server `BYE`. A complete `NO` leaves the
+session usable. Set `Options.OnWarning` to receive successful script validation
+warnings. `Options.Debug` traces the exchange and redacts authentication
+credentials and literal content.
 
 ## Proxying
 
