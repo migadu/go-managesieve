@@ -2,6 +2,7 @@ package managesieveclient_test
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/migadu/go-managesieve/managesieveclient"
@@ -98,6 +99,55 @@ func TestMalformedStatusFramingClosesTheConnection(t *testing.T) {
 			}
 			if !closed(c) {
 				t.Error("the connection was left open after a malformed response")
+			}
+		})
+	}
+}
+
+func TestCapabilitiesAcceptValidQuotedLiteralAndUnquotedForms(t *testing.T) {
+	c, _, _ := scripted(t, managesieveclient.Options{},
+		"{4}\r\nSIEV {8}\r\nfileinto\r\n"+
+			"\"NOTIFY\" \"mailto\"  \r\n"+
+			"\"LANGUAGE\" {2}\r\nen  \r\n"+
+			"\"STARTTLS\"  \r\n"+
+			"X-CUSTOM bare value  \r\n"+
+			"X-FLAG  \r\n"+
+			"OK\r\n")
+	want := map[string]string{
+		"SIEV":     "fileinto",
+		"NOTIFY":   "mailto",
+		"LANGUAGE": "en",
+		"STARTTLS": "",
+		"X-CUSTOM": "bare value",
+		"X-FLAG":   "",
+	}
+	if got := c.Capabilities(); !reflect.DeepEqual(got, want) {
+		t.Errorf("capabilities = %q, want %q", got, want)
+	}
+}
+
+func TestMalformedCapabilityFramingClosesTheConnection(t *testing.T) {
+	for _, tc := range []struct{ name, reply string }{
+		{"trailing quoted value", "\"CAP\" \"val\" \"extra\"\r\nOK\r\n"},
+		{"trailing literal after quoted value", "\"CAP\" \"val\" {3}\r\nabc\r\nOK\r\n"},
+		{"trailing text after literal value", "\"CAP\" {3}\r\nval extra\r\nOK\r\n"},
+		{"missing space between quoted name and value", "\"CAP\"\"val\"\r\nOK\r\n"},
+		{"missing space after literal name", "{3}\r\nCAP\"val\"\r\nOK\r\n"},
+		{"trailing space on literal header", "\"CAP\" {3} \r\nval\r\nOK\r\n"},
+		{"unquoted name with literal brace", "CAP{3}\r\nval\r\nOK\r\n"},
+		{"unquoted name with quote", "CAP\"val\"\r\nOK\r\n"},
+		{"unquoted value with literal brace", "\"CAP\" val {3}\r\nabc\r\nOK\r\n"},
+		{"unquoted value with quote", "\"CAP\" val \"x\"\r\nOK\r\n"},
+		{"unquoted name past limit", "TOOLONG \"v\"\r\nOK\r\n"},
+		{"unquoted value past limit", "\"CAP\" toolong\r\nOK\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ctx, _ := scripted(t, managesieveclient.Options{MaxStringSize: 4}, "OK\r\n", tc.reply)
+			if _, err := c.Capability(ctx); err == nil {
+				t.Fatal("Capability accepted a malformed capability line")
+			}
+			if !closed(c) {
+				t.Error("the connection was left open after a malformed capability line")
 			}
 		})
 	}

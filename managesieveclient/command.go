@@ -48,9 +48,15 @@ func (cmd *command) str(s string) *command {
 	return cmd
 }
 
-// secret adds s as a quoted string, traced as [REDACTED].
+// secret adds s as a string, quoted when RFC 5804 allows and a literal
+// otherwise, traced as [REDACTED].
 func (cmd *command) secret(s string) *command {
-	cmd.wire.WriteString(" " + managesieve.Quote(s))
+	q := managesieve.Quote(s)
+	if !utf8.ValidString(s) || strings.ContainsAny(s, "\x00\r\n") || len(q)-2 > maxQuoted {
+		cmd.wire.WriteString(" {" + strconv.Itoa(len(s)) + "+}\r\n" + s)
+	} else {
+		cmd.wire.WriteString(" " + q)
+	}
 	cmd.line.WriteString(" [REDACTED]")
 	return cmd
 }

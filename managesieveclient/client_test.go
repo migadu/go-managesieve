@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"math/big"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,6 +131,30 @@ func TestAuthFailure(t *testing.T) {
 	}
 	if perr.Response != `NO "Authentication failed"` {
 		t.Errorf("failure response = %q", perr.Response)
+	}
+}
+
+func TestAuthenticatePlainAtQuotedLimit(t *testing.T) {
+	// Three 255-octet fields and two NUL separators encode to exactly 1024
+	// base64 octets. The enclosing quotes do not count toward that limit.
+	user := strings.Repeat("u", 255)
+	password := strings.Repeat("p", 255)
+	store := managesievemem.New()
+	store.AddUser(user, password)
+	addr := startServer(t, managesieveserver.Options{
+		NewSession:     store.NewSession,
+		InsecureAuth:   true,
+		MaxAuthLiteral: 1023,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := managesieveclient.Dial(ctx, addr, managesieveclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.AuthenticatePlain(ctx, user, user, password); err != nil {
+		t.Fatalf("AuthenticatePlain at the quoted limit: %v", err)
 	}
 }
 

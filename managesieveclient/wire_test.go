@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -90,6 +91,8 @@ func closed(c *managesieveclient.Client) bool {
 // cannot hold it.
 func TestCommandsNameAScriptAsTheServerReadsIt(t *testing.T) {
 	long := strings.Repeat("n", 1025)
+	escapedAtLimit := strings.Repeat("n", 1022) + `"`
+	escapedOverLimit := strings.Repeat("n", 1023) + `"`
 	names := []struct{ name, wire string }{
 		{`Kept "by hand" \ here`, `"Kept \"by hand\" \\ here"`},
 		{"Family 👨‍👩‍👧", "\"Family 👨‍👩‍👧\""},
@@ -100,6 +103,8 @@ func TestCommandsNameAScriptAsTheServerReadsIt(t *testing.T) {
 		{"nul\x00", "{4+}\r\nnul\x00"},
 		{strings.Repeat("n", 1024), `"` + strings.Repeat("n", 1024) + `"`},
 		{long, "{1025+}\r\n" + long},
+		{escapedAtLimit, `"` + strings.Repeat("n", 1022) + `\""`},
+		{escapedOverLimit, "{1024+}\r\n" + escapedOverLimit},
 	}
 	commands := []struct {
 		verb string
@@ -593,5 +598,25 @@ func TestTraceLeavesOutCredentialsAndLiterals(t *testing.T) {
 	}, "\n") + "\n"
 	if got := trace.String(); got != want {
 		t.Errorf("trace:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// Long SASL PLAIN credentials that exceed the RFC 5804 1024-octet quoted
+// limit go as a non-synchronizing literal and remain redacted in Debug traces.
+func TestAuthenticatePlainLongSecretUsesLiteralAndRedactsTrace(t *testing.T) {
+	password := strings.Repeat("p", 800)
+	enc := base64.StdEncoding.EncodeToString([]byte("\x00ada@example.com\x00" + password))
+	var trace bytes.Buffer
+	c, ctx, sent := scripted(t, managesieveclient.Options{Debug: &trace}, "OK\r\n", "OK\r\n")
+	if err := c.AuthenticatePlain(ctx, "", "ada@example.com", password); err != nil {
+		t.Fatal(err)
+	}
+	wantWire := fmt.Sprintf("AUTHENTICATE \"PLAIN\" {%d+}\r\n%s\r\n", len(enc), enc)
+	if got := <-sent; got != wantWire {
+		t.Errorf("sent %q, want %q", got, wantWire)
+	}
+	wantTrace := "S: OK\nC: AUTHENTICATE \"PLAIN\" [REDACTED]\nS: OK\n"
+	if got := trace.String(); got != wantTrace {
+		t.Errorf("trace:\n%s\nwant:\n%s", got, wantTrace)
 	}
 }
