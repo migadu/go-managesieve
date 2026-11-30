@@ -239,7 +239,7 @@ func (c *Client) literalSize(header string) (int, error) {
 // optional value, each a string. A name or a value that is not one is taken
 // as it is, as some servers leave them unquoted.
 func (c *Client) readCapability(line string) (name, value string, err error) {
-	line = strings.TrimSpace(line)
+	line = strings.TrimLeft(line, " ")
 	if line == "" {
 		return "", "", nil
 	}
@@ -248,15 +248,38 @@ func (c *Client) readCapability(line string) (name, value string, err error) {
 		if name, rest, err = c.readString(line); err != nil {
 			return "", "", err
 		}
+		if rest != "" && rest[0] != ' ' {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
 	} else {
 		name, rest, _ = strings.Cut(line, " ")
+		if strings.ContainsAny(name, "\"{\t\r\n\x00") {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
+		if len(name) > c.maxString {
+			return "", "", fmt.Errorf("managesieveclient: string exceeds the %d-octet limit", c.maxString)
+		}
 	}
-	rest = strings.TrimSpace(rest)
+	rest = strings.TrimLeft(rest, " ")
+	if rest == "" {
+		return name, "", nil
+	}
 	if !startsString(rest) {
+		rest = strings.TrimRight(rest, " ")
+		if strings.ContainsAny(rest, "\"{\r\n\x00") || strings.HasPrefix(rest, "\t") {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
+		if len(rest) > c.maxString {
+			return "", "", fmt.Errorf("managesieveclient: string exceeds the %d-octet limit", c.maxString)
+		}
 		return name, rest, nil
 	}
-	if value, _, err = c.readString(rest); err != nil {
+	var tail string
+	if value, tail, err = c.readString(rest); err != nil {
 		return "", "", err
+	}
+	if strings.TrimLeft(tail, " ") != "" {
+		return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
 	}
 	return name, value, nil
 }
