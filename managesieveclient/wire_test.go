@@ -262,7 +262,6 @@ func TestGetScriptRefusesWhatIsNoScript(t *testing.T) {
 		{"two strings", part + part + "OK\r\n"},
 		{"unclosed quoted", `"keep; # \"a\"` + "\r\nOK\r\n"},
 		{"text after script", "\"keep;\" more\r\nOK\r\n"},
-		{"no script", "OK\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n", tc.reply)
@@ -283,6 +282,16 @@ func TestGetScriptRefusesWhatIsNoScript(t *testing.T) {
 				t.Error("the connection was left open, out of step")
 			}
 		})
+	}
+}
+
+func TestGetScriptWithoutDataLeavesTheSessionUsable(t *testing.T) {
+	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n", "OK\r\n", "\"\"\r\nOK\r\n")
+	if _, err := c.GetScript(ctx, "missing"); !errors.Is(err, managesieveclient.ErrNoScript) {
+		t.Fatalf("missing script: %v", err)
+	}
+	if got, err := c.GetScript(ctx, "empty"); err != nil || got != "" {
+		t.Fatalf("empty script = %q, %v", got, err)
 	}
 }
 
@@ -349,14 +358,24 @@ func TestARefusalIsReadWholeAndTheSessionGoesOn(t *testing.T) {
 	}
 }
 
-// The text of an OK can be a literal, as PUTSCRIPT's warnings may be: it is
-// read, and the next response read in step.
-func TestWarningsInALiteralLeaveTheNextResponseInStep(t *testing.T) {
+func TestScriptWarningsAreReportedAndLeaveTheSessionInStep(t *testing.T) {
 	message := "NO \"this line is warning text, not the next response\"\r\nA second warning"
-	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n",
-		fmt.Sprintf("OK (WARNINGS) {%d}\r\n%s\r\n", len(message), message), "OK \"activated\"\r\n")
+	var warnings []string
+	c, ctx, _ := scripted(t, managesieveclient.Options{
+		OnWarning: func(text string) { warnings = append(warnings, text) },
+	}, "OK\r\n",
+		fmt.Sprintf("OK (WARNINGS) {%d}\r\n%s\r\n", len(message), message),
+		"OK (warnings) \"line 1: check warning\"\r\n",
+		"NO (WARNINGS) \"refused\"\r\n", "OK \"activated\"\r\n")
 	if err := c.PutScript(ctx, "main", "keep;"); err != nil {
 		t.Fatal(err)
+	}
+	if err := c.CheckScript(ctx, "keep;"); err != nil {
+		t.Fatal(err)
+	}
+	refusal(t, c.CheckScript(ctx, "keep;"), "WARNINGS")
+	if want := []string{message, "line 1: check warning"}; !reflect.DeepEqual(warnings, want) {
+		t.Errorf("warnings = %q, want %q", warnings, want)
 	}
 	if err := c.SetActive(ctx, "main"); err != nil {
 		t.Fatalf("the warning was read as the next response: %v", err)
@@ -371,7 +390,7 @@ func TestAnAnswerThatIsNoNoClosesTheConnection(t *testing.T) {
 		{"BYE", "BYE \"session ended\"\r\n"},
 		{"BYE with code", "BYE (TRYLATER) \"shutting down\"\r\n"},
 		{"unclosed code", "OK (UNFINISHED\r\nOK\r\n"},
-		{"bare text after NO", "NO not a string\r\n"},
+		{"second string after NO", "NO \"first\" \"unexpected\"\r\n"},
 		{"oversized literal text", fmt.Sprintf("OK (WARNINGS) {%d}\r\n", maxString+1)},
 		{"data line", "\"unexpected\"\r\nOK\r\n"},
 	} {

@@ -13,20 +13,20 @@ import (
 // simple sends cmd and reads the status response that is its whole answer.
 func (c *Client) simple(ctx context.Context, cmd *command) error {
 	return c.do(ctx, func() error {
-		if err := c.send(ctx, cmd); err != nil {
+		if err := c.send(cmd); err != nil {
 			return err
 		}
-		return c.readDone(ctx)
+		return c.readDone()
 	})
 }
 
 // readDone reads a status response, refusing any other line before it.
-func (c *Client) readDone(ctx context.Context) error {
-	line, err := c.readLine(ctx)
+func (c *Client) readDone() error {
+	line, err := c.readLine()
 	if err != nil {
 		return err
 	}
-	return c.readStatus(ctx, line)
+	return c.readStatus(line)
 }
 
 // Noop sends NOOP (RFC 5804 §2.13). It finds out whether the session is still
@@ -42,16 +42,16 @@ func (c *Client) Noop(ctx context.Context) error {
 func (c *Client) ListScripts(ctx context.Context) ([]managesieve.ScriptInfo, error) {
 	var scripts []managesieve.ScriptInfo
 	err := c.do(ctx, func() error {
-		if err := c.send(ctx, newCommand("LISTSCRIPTS")); err != nil {
+		if err := c.send(newCommand("LISTSCRIPTS")); err != nil {
 			return err
 		}
 		for {
-			line, err := c.readLine(ctx)
+			line, err := c.readLine()
 			if err != nil {
 				return err
 			}
 			if isStatusLine(line) {
-				return c.readStatus(ctx, line)
+				return c.readStatus(line)
 			}
 			if !startsString(line) {
 				return &ProtocolError{Response: line}
@@ -59,7 +59,7 @@ func (c *Client) ListScripts(ctx context.Context) ([]managesieve.ScriptInfo, err
 			if len(scripts) == c.maxScripts {
 				return fmt.Errorf("managesieveclient: more than %d scripts listed", c.maxScripts)
 			}
-			name, rest, err := c.readString(ctx, line)
+			name, rest, err := c.readString(line)
 			if err != nil {
 				return err
 			}
@@ -80,8 +80,10 @@ func (c *Client) ListScripts(ctx context.Context) ([]managesieve.ScriptInfo, err
 	return scripts, nil
 }
 
-// errNoScript is GETSCRIPT answered with OK and no script.
-var errNoScript = errors.New("managesieveclient: GETSCRIPT answered OK without a script")
+// ErrNoScript reports a successful GETSCRIPT response that omitted the script.
+// Some servers respond this way when the script has disappeared. The session
+// remains usable. A server's NO (NONEXISTENT) is reported as a *ProtocolError.
+var ErrNoScript = errors.New("managesieveclient: GETSCRIPT answered OK without a script")
 
 // GetScript reads the script stored under name (RFC 5804 §2.9). A script
 // longer than Options.MaxStringSize is refused. A server sends it as a literal
@@ -89,37 +91,42 @@ var errNoScript = errors.New("managesieveclient: GETSCRIPT answered OK without a
 // each quote or backslash in it is escaped.
 func (c *Client) GetScript(ctx context.Context, name string) (string, error) {
 	var script string
+	var hasScript bool
 	err := c.do(ctx, func() error {
-		if err := c.send(ctx, newCommand("GETSCRIPT").str(name)); err != nil {
+		if err := c.send(newCommand("GETSCRIPT").str(name)); err != nil {
 			return err
 		}
-		line, err := c.readLineLimit(ctx, max(c.maxLine, 2*c.maxString+2))
+		line, err := c.readLineLimit(max(c.maxLine, 2*c.maxString+2))
 		if err != nil {
 			return err
 		}
 		if isStatusLine(line) {
-			if err := c.readStatus(ctx, line); err != nil {
-				return err
-			}
-			return errNoScript
+			return c.readStatus(line)
 		}
 		if !startsString(line) {
 			return &ProtocolError{Response: line}
 		}
-		value, rest, err := c.readString(ctx, line)
+		value, rest, err := c.readString(line)
 		if err != nil {
 			return err
 		}
 		if strings.TrimSpace(rest) != "" {
 			return &ProtocolError{Response: line}
 		}
-		if err := c.readDone(ctx); err != nil {
+		if err := c.readDone(); err != nil {
 			return err
 		}
 		script = value
+		hasScript = true
 		return nil
 	})
-	return script, err
+	if err != nil {
+		return "", err
+	}
+	if !hasScript {
+		return "", ErrNoScript
+	}
+	return script, nil
 }
 
 // PutScript stores content under name (RFC 5804 §2.6). The server checks the

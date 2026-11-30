@@ -107,10 +107,11 @@ if err := c.SetActive(ctx, "main"); err != nil {
 ```
 
 Every string the server sends is bounded by `Options.MaxStringSize`, and a
-literal past it is refused before it is read. A command that fails in any way
-but a `NO` closes the connection, since the client is then out of step with
-the server. `Options.Debug` traces the exchange, without the credentials or
-the content of literals.
+literal past it is refused before it is read. The client closes the connection
+after an I/O or framing error or a server `BYE`. A complete `NO` leaves the
+session usable. Set `Options.OnWarning` to receive successful script validation
+warnings. `Options.Debug` traces the exchange and redacts authentication
+credentials and literal content.
 
 ## Proxying
 

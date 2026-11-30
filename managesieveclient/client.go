@@ -14,10 +14,9 @@
 // Options.MaxCapabilityLines, and every string the server sends by
 // Options.MaxStringSize.
 //
-// A command that fails in any way but a NO from the server leaves the client
-// out of step with it: the reply may be partly read, or still on its way. The
-// client then closes the connection, and every later command returns the
-// error that closed it. A cancelled context does the same.
+// A server BYE, an I/O or framing error, or a cancelled context closes the
+// connection. Every later command returns the error that closed it. A complete
+// NO or a GETSCRIPT response that returns ErrNoScript leaves the session usable.
 //
 // A Client is not safe for concurrent use.
 package managesieveclient
@@ -32,7 +31,6 @@ import (
 	"io"
 	"net"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -77,6 +75,11 @@ type Options struct {
 	// [REDACTED], and the octets of a literal, sent or received, as their
 	// number. A line sent with Cmd is traced as it is.
 	Debug io.Writer
+
+	// OnWarning receives the text of a successful (WARNINGS) response.
+	// It runs synchronously during the operation and must not call back
+	// into the Client.
+	OnWarning func(message string)
 }
 
 // Client is a ManageSieve client connection.
@@ -89,6 +92,7 @@ type Client struct {
 	maxString  int
 	maxScripts int
 	debug      io.Writer
+	onWarning  func(string)
 	caps       map[string]string
 	greeting   string
 
@@ -96,12 +100,9 @@ type Client struct {
 	// returned by every later command.
 	err error
 
-	// deadlineMu serialises per-operation deadline arming against the
-	// guard's cancellation poisoning: once poisoned is set, no later arm may
-	// resurrect a live deadline, or a read/write racing with the
-	// cancellation could block until the (possibly distant) ctx deadline.
-	deadlineMu sync.Mutex
-	poisoned   bool
+	// deadline is the persistent deadline set by SetDeadline. Operations may
+	// temporarily shorten it to honour their context.
+	deadline time.Time
 }
 
 // ProtocolError reports a response other than the one expected: a NO or a BYE,
@@ -182,18 +183,10 @@ func NewClient(ctx context.Context, rawConn net.Conn, opts Options) (*Client, er
 	}
 
 	conn := rawConn
-
-	// Implicit TLS: wrap before reading the greeting.
+	var implicitTLS *tls.Conn
 	if opts.TLSConfig != nil && !opts.STARTTLS {
-		tconn := tls.Client(rawConn, opts.TLSConfig)
-		if dl, ok := ctx.Deadline(); ok {
-			_ = tconn.SetDeadline(dl)
-		}
-		if err := tconn.HandshakeContext(ctx); err != nil {
-			rawConn.Close()
-			return nil, err
-		}
-		conn = tconn
+		implicitTLS = tls.Client(rawConn, opts.TLSConfig)
+		conn = implicitTLS
 	}
 
 	c := &Client{
@@ -205,24 +198,26 @@ func NewClient(ctx context.Context, rawConn net.Conn, opts Options) (*Client, er
 		maxString:  maxString,
 		maxScripts: maxScripts,
 		debug:      opts.Debug,
+		onWarning:  opts.OnWarning,
 	}
 
-	// Make the greeting read and any STARTTLS upgrade interruptible by ctx
-	// cancellation (the deadline, when set, is applied per read/write).
-	stop := c.guard(ctx)
-	defer stop()
-
-	if err := c.readCapabilityBlock(ctx); err != nil {
-		conn.Close()
-		return nil, err
-	}
-
-	// STARTTLS upgrade path.
-	if opts.TLSConfig != nil && opts.STARTTLS {
-		if err := c.startTLS(ctx, opts.TLSConfig); err != nil {
-			conn.Close()
-			return nil, err
+	err := c.runExchange(ctx, func() error {
+		if implicitTLS != nil {
+			if err := implicitTLS.HandshakeContext(ctx); err != nil {
+				return err
+			}
 		}
+		if err := c.readCapabilityBlock(); err != nil {
+			return err
+		}
+		if opts.TLSConfig != nil && opts.STARTTLS {
+			return c.startTLS(ctx, opts.TLSConfig)
+		}
+		return nil
+	})
+	if err != nil {
+		rawConn.Close()
+		return nil, err
 	}
 
 	return c, nil
@@ -243,9 +238,8 @@ func (c *Client) Capabilities() map[string]string {
 	return out
 }
 
-// Conn returns the underlying net.Conn. After authentication, the caller
-// typically clears deadlines (conn.SetDeadline(time.Time{})) and relays bytes
-// between this conn and the downstream client.
+// Conn returns the underlying net.Conn. A caller may take it over after
+// authentication to relay bytes between this conn and the downstream client.
 func (c *Client) Conn() net.Conn { return c.conn }
 
 // Reader returns the buffered reader over the connection. It may already hold
@@ -263,17 +257,24 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// SetDeadline sets the read/write deadline on the underlying connection. Pass
-// the zero Time to clear deadlines before entering a relay.
-func (c *Client) SetDeadline(t time.Time) error { return c.conn.SetDeadline(t) }
+// SetDeadline sets a persistent read/write deadline. An operation with an
+// earlier context deadline uses that deadline until it finishes. Pass the
+// zero Time to clear the persistent deadline.
+func (c *Client) SetDeadline(t time.Time) error {
+	if err := c.conn.SetDeadline(t); err != nil {
+		return err
+	}
+	c.deadline = t
+	return nil
+}
 
 // Capability issues CAPABILITY and returns the refreshed capability map.
 func (c *Client) Capability(ctx context.Context) (map[string]string, error) {
 	err := c.do(ctx, func() error {
-		if err := c.send(ctx, newCommand("CAPABILITY")); err != nil {
+		if err := c.send(newCommand("CAPABILITY")); err != nil {
 			return err
 		}
-		return c.readCapabilityBlock(ctx)
+		return c.readCapabilityBlock()
 	})
 	if err != nil {
 		return nil, err
@@ -305,14 +306,19 @@ func (c *Client) AuthenticatePlain(ctx context.Context, identity, username, pass
 // response verbatim (including "OK"/"NO"/"BYE"). It does not read
 // capability blocks or literals; use Reader for those.
 func (c *Client) Cmd(ctx context.Context, line string) (string, error) {
-	if c.err != nil {
-		return "", c.err
-	}
-	defer c.guard(ctx)()
-	if err := c.writeCmd(ctx, line); err != nil {
+	var response string
+	err := c.do(ctx, func() error {
+		if err := c.writeCmd(line); err != nil {
+			return err
+		}
+		var err error
+		response, err = c.readLine()
+		return err
+	})
+	if err != nil {
 		return "", err
 	}
-	return c.readLine(ctx)
+	return response, nil
 }
 
 // Logout sends LOGOUT and expects "OK".
@@ -329,12 +335,43 @@ func (c *Client) do(ctx context.Context, exchange func() error) error {
 	if c.err != nil {
 		return c.err
 	}
-	defer c.guard(ctx)()
-	err := exchange()
+	err := c.runExchange(ctx, exchange)
 	if err != nil && !isNo(err) {
 		c.fail(err)
 	}
 	return err
+}
+
+// runExchange owns socket deadlines for the duration of one exchange. Stop
+// and join the cancellation callback before restoring the persistent deadline.
+func (c *Client) runExchange(ctx context.Context, exchange func() error) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn := c.conn
+	deadline, hasDeadline := ctx.Deadline()
+	temporary := hasDeadline && (c.deadline.IsZero() || deadline.Before(c.deadline))
+	if temporary {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return err
+		}
+	}
+	stop := c.guard(ctx)
+	defer func() {
+		stop()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		} else if temporary && (err == nil || isNo(err)) {
+			// A server can close immediately after the final reply to LOGOUT.
+			// Some transports then refuse SetDeadline even though the reply
+			// was received in full.
+			if restoreErr := conn.SetDeadline(c.deadline); restoreErr != nil &&
+				!errors.Is(restoreErr, net.ErrClosed) && !errors.Is(restoreErr, io.ErrClosedPipe) {
+				err = restoreErr
+			}
+		}
+	}()
+	return exchange()
 }
 
 // fail closes the connection after err.
@@ -350,93 +387,34 @@ func (c *Client) trace(prefix, line string) {
 	}
 }
 
-// guard makes the current operation interruptible by ctx *cancellation* (a
-// ctx *deadline* is already applied to the socket by readLine/writeCmd): if
-// ctx is cancelled while the operation is in flight, the connection deadline
-// is forced into the past, unblocking any blocked read or write with a
-// timeout error. The returned stop function must be called when the
-// operation completes; nesting guards is harmless.
-//
-// The conn is captured at guard creation: even after a STARTTLS upgrade,
-// poisoning the deadline of the underlying conn unblocks reads on the TLS
-// layer above it.
-func (c *Client) guard(ctx context.Context) (stop func()) {
-	if ctx == nil || ctx.Done() == nil {
+// guard interrupts blocked I/O when ctx is cancelled. For STARTTLS the
+// captured connection remains the underlying transport after the upgrade.
+func (c *Client) guard(ctx context.Context) func() {
+	if ctx.Done() == nil {
 		return func() {}
 	}
 	conn := c.conn
 	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			c.deadlineMu.Lock()
-			select {
-			case <-done:
-				// The operation already completed: a cancellation arriving
-				// afterwards (e.g. a deferred cancel) must not poison the
-				// connection for subsequent operations.
-			default:
-				// Poison, don't just poke: readLine/writeCmd re-arm the
-				// deadline from ctx.Deadline(), and an arm racing with this
-				// poke would otherwise resurrect a live deadline.
-				c.poisoned = true
-				_ = conn.SetDeadline(time.Now().Add(-time.Second))
-			}
-			c.deadlineMu.Unlock()
-		case <-done:
-		}
-	}()
-	return func() {
-		// Taking the mutex orders this stop against an in-flight poke: after
-		// stop returns, either the poke has fully landed (cancelled mid-op)
-		// or it will observe done closed and skip.
-		c.deadlineMu.Lock()
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
 		close(done)
-		c.deadlineMu.Unlock()
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
 	}
-}
-
-// armReadDeadline applies ctx's deadline to reads unless the connection has
-// been poisoned by a cancellation, in which case the expired deadline stays.
-func (c *Client) armReadDeadline(ctx context.Context) {
-	dl, ok := ctx.Deadline()
-	if !ok {
-		return
-	}
-	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-	if c.poisoned {
-		return
-	}
-	_ = c.conn.SetReadDeadline(dl)
-}
-
-// armWriteDeadline is armReadDeadline's write-side counterpart.
-func (c *Client) armWriteDeadline(ctx context.Context) {
-	dl, ok := ctx.Deadline()
-	if !ok {
-		return
-	}
-	c.deadlineMu.Lock()
-	defer c.deadlineMu.Unlock()
-	if c.poisoned {
-		return
-	}
-	_ = c.conn.SetWriteDeadline(dl)
 }
 
 func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
-	if err := c.send(ctx, newCommand("STARTTLS")); err != nil {
+	if err := c.send(newCommand("STARTTLS")); err != nil {
 		return err
 	}
-	if err := c.readDone(ctx); err != nil {
+	if err := c.readDone(); err != nil {
 		return err
 	}
 
 	tconn := tls.Client(c.conn, cfg)
-	if dl, ok := ctx.Deadline(); ok {
-		_ = tconn.SetDeadline(dl)
-	}
 	if err := tconn.HandshakeContext(ctx); err != nil {
 		return err
 	}
@@ -447,31 +425,31 @@ func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
 	c.writer = bufio.NewWriter(tconn)
 
 	// RFC 5804 §2.2: the server re-issues the capability block after TLS.
-	return c.readCapabilityBlock(ctx)
+	return c.readCapabilityBlock()
 }
 
 // readCapabilityBlock consumes a capability listing terminated by an OK line
 // (the greeting, a CAPABILITY response, or the post-STARTTLS re-issue),
 // replacing the stored capability map.
-func (c *Client) readCapabilityBlock(ctx context.Context) error {
+func (c *Client) readCapabilityBlock() error {
 	caps := make(map[string]string)
 	for i := 0; ; i++ {
 		if i >= c.maxCaps {
 			return errors.New("managesieveclient: capability block too long")
 		}
-		line, err := c.readLine(ctx)
+		line, err := c.readLine()
 		if err != nil {
 			return err
 		}
 		if isStatusLine(line) {
-			if err := c.readStatus(ctx, line); err != nil {
+			if err := c.readStatus(line); err != nil {
 				return err
 			}
 			c.caps = caps
 			c.greeting = line
 			return nil
 		}
-		name, value, err := c.readCapability(ctx, line)
+		name, value, err := c.readCapability(line)
 		if err != nil {
 			return err
 		}
@@ -481,49 +459,46 @@ func (c *Client) readCapabilityBlock(ctx context.Context) error {
 	}
 }
 
-func (c *Client) writeCmd(ctx context.Context, line string) error {
+func (c *Client) writeCmd(line string) error {
 	c.trace("C: ", line)
-	c.armWriteDeadline(ctx)
 	if _, err := c.writer.WriteString(line + "\r\n"); err != nil {
 		return err
 	}
 	return c.writer.Flush()
 }
 
-func (c *Client) readLine(ctx context.Context) (string, error) {
-	return c.readLineLimit(ctx, c.maxLine)
+func (c *Client) readLine() (string, error) {
+	return c.readLineLimit(c.maxLine)
 }
 
-// readLineLimit reads a line of at most limit octets, without its line
-// break.
-func (c *Client) readLineLimit(ctx context.Context, limit int) (string, error) {
-	c.armReadDeadline(ctx)
+// readLineLimit reads a CRLF-terminated line of at most limit octets,
+// excluding the line break.
+func (c *Client) readLineLimit(limit int) (string, error) {
 	var line []byte
 	for {
-		chunk, isPrefix, err := c.reader.ReadLine()
-		if err != nil {
-			return "", err
-		}
-		if len(line)+len(chunk) > limit {
+		chunk, err := c.reader.ReadSlice('\n')
+		if len(chunk)-2 > limit-len(line) {
 			return "", errors.New("managesieveclient: response line too long")
 		}
 		line = append(line, chunk...)
-		if !isPrefix {
-			break
+		switch err {
+		case bufio.ErrBufferFull:
+			continue
+		case nil:
+			if len(line) < 2 || line[len(line)-2] != '\r' {
+				return "", errors.New("managesieveclient: response line missing CRLF")
+			}
+		case io.EOF:
+			if len(line) != 0 {
+				return "", io.ErrUnexpectedEOF
+			}
+			return "", err
+		default:
+			return "", err
 		}
+		break
 	}
-	c.trace("S: ", string(line))
-	return string(line), nil
-}
-
-// isStatus reports whether line is a status response with the given code
-// ("OK", "NO", "BYE") as a distinct token, not merely a capability whose name
-// begins with those letters (e.g. "NOTIFY" must not be read as a "NO"
-// response). A status line is the bare code, or the code followed by a space
-// or a response-code parenthesis.
-func isStatus(line, code string) bool {
-	return line == code ||
-		strings.HasPrefix(line, code+" ") ||
-		strings.HasPrefix(line, code+"(") ||
-		strings.HasPrefix(line, code+" (")
+	response := string(line[:len(line)-2])
+	c.trace("S: ", response)
+	return response, nil
 }

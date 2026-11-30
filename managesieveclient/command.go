@@ -1,7 +1,6 @@
 package managesieveclient
 
 import (
-	"context"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -70,11 +69,10 @@ func (cmd *command) literal(s string) *command {
 
 // send writes cmd and the line break that ends it. The line break goes even
 // after a literal whose octets end in one: those belong to the literal.
-func (c *Client) send(ctx context.Context, cmd *command) error {
+func (c *Client) send(cmd *command) error {
 	for _, line := range append(cmd.trace, cmd.line.String()) {
 		c.trace("C: ", line)
 	}
-	c.armWriteDeadline(ctx)
 	if _, err := c.writer.WriteString(cmd.wire.String() + "\r\n"); err != nil {
 		return err
 	}

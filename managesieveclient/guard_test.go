@@ -1,11 +1,5 @@
 package managesieveclient
 
-// White-box test for the guard/deadline poisoning race: guard() unblocks a
-// cancelled operation by forcing the connection deadline into the past, but
-// readLine/writeCmd re-arm the deadline from ctx.Deadline() — an arm that
-// lands after the poison used to override it, leaving the operation blocked
-// until the (possibly distant) context deadline.
-
 import (
 	"bufio"
 	"context"
@@ -55,10 +49,8 @@ func (c *deadlineConn) currentDeadline() time.Time {
 	return c.deadline
 }
 
-// TestGuardPoisonNotOverridden: once the guard has poisoned the deadline for
-// a cancelled context, a subsequent per-read deadline arm (the next readLine
-// of a multi-line operation, using ctx.Deadline() far in the future) must not
-// resurrect a live deadline — the read must fail immediately.
+// A subsequent read in a multi-line operation must still see the expired
+// deadline the cancellation guard installed.
 func TestGuardPoisonNotOverridden(t *testing.T) {
 	conn := &deadlineConn{}
 	c := &Client{
@@ -88,11 +80,9 @@ func TestGuardPoisonNotOverridden(t *testing.T) {
 		t.Fatal("guard never poisoned the deadline after cancellation")
 	}
 
-	// The next read of the (cancelled) operation re-arms from ctx.Deadline()
-	// — one hour away. It must not override the poison.
 	errCh := make(chan error, 1)
 	go func() {
-		_, err := c.readLine(ctx)
+		_, err := c.readLine()
 		errCh <- err
 	}()
 	select {

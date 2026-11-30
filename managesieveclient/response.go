@@ -1,7 +1,6 @@
 package managesieveclient
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"strconv"
@@ -10,7 +9,23 @@ import (
 
 // isStatusLine reports whether line is a status response: OK, NO or BYE.
 func isStatusLine(line string) bool {
-	return isStatus(line, "OK") || isStatus(line, "NO") || isStatus(line, "BYE")
+	return statusAtom(line) != ""
+}
+
+// statusAtom recognizes a complete ASCII status token. Also accept a code
+// parenthesis attached to the token, as some servers omit the space.
+func statusAtom(line string) string {
+	end := strings.IndexAny(line, " (")
+	if end < 0 {
+		end = len(line)
+	}
+	atom := line[:end]
+	for _, status := range [...]string{"OK", "NO", "BYE"} {
+		if len(atom) == len(status) && strings.EqualFold(atom, status) {
+			return status
+		}
+	}
+	return ""
 }
 
 // startsString reports whether s begins with a string, quoted or literal.
@@ -22,67 +37,133 @@ func startsString(s string) bool {
 // code (§1.3) and its text, which may be a literal read from the connection. A NO or
 // a BYE is returned as a *ProtocolError; a line that is no status response at
 // all, or a malformed one, as an error.
-//
-// The text of an OK may be followed by bare words, as in a greeting some
-// deployed servers send ("OK "Sora" ManageSieve server ready."), and they are
-// ignored. The text of a NO or a BYE is only ever a string.
-func (c *Client) readStatus(ctx context.Context, line string) error {
-	status := ""
-	for _, s := range []string{"OK", "NO", "BYE"} {
-		if isStatus(line, s) {
-			status = s
-		}
+func (c *Client) readStatus(line string) error {
+	status, code, message, err := c.parseStatus(line)
+	if err != nil {
+		return err
 	}
+	if status == "OK" {
+		if code == "WARNINGS" && c.onWarning != nil {
+			c.onWarning(message)
+		}
+		return nil
+	}
+	return &ProtocolError{Response: line, Status: status, Code: code, Message: message}
+}
+
+func (c *Client) parseStatus(line string) (status, code, message string, err error) {
+	status = statusAtom(line)
 	if status == "" {
-		return &ProtocolError{Response: line}
+		return "", "", "", &ProtocolError{Response: line}
 	}
 
 	rest := strings.TrimLeft(line[len(status):], " ")
-	code := ""
 	if strings.HasPrefix(rest, "(") {
-		end := responseCodeEnd(rest)
-		if end < 0 {
-			return fmt.Errorf("managesieveclient: unclosed response code in %q", line)
+		if code, rest, err = c.readResponseCode(rest[1:]); err != nil {
+			return "", "", "", err
 		}
-		if fields := strings.Fields(rest[1:end]); len(fields) > 0 {
-			code = strings.ToUpper(fields[0])
+		if rest != "" && rest[0] != ' ' {
+			return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 		}
-		rest = strings.TrimLeft(rest[end+1:], " ")
+		rest = strings.TrimLeft(rest, " ")
 	}
 
-	text := ""
-	if startsString(rest) {
-		var err error
-		if text, rest, err = c.readString(ctx, rest); err != nil {
-			return err
+	// The bundled server and other deployments can send bare diagnostics.
+	// Keep treating a leading quote or brace as protocol framing.
+	if !startsString(rest) {
+		if strings.ContainsAny(rest, "\r\n\x00") || strings.HasPrefix(rest, ")") || strings.HasPrefix(rest, "\t") {
+			return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 		}
+		if len(rest) > c.maxString {
+			return "", "", "", fmt.Errorf("managesieveclient: string exceeds the %d-octet limit", c.maxString)
+		}
+		return status, code, rest, nil
 	}
-	if strings.TrimSpace(rest) != "" && status != "OK" {
-		return fmt.Errorf("managesieveclient: malformed response %q", line)
+	if message, rest, err = c.readString(rest); err != nil {
+		return "", "", "", err
 	}
 
-	if status == "OK" {
-		return nil
+	// Some deployed servers append plain prose after the quoted OK greeting.
+	// Do not accept a second string or the start of another literal there.
+	if rest != "" && rest[0] != ' ' {
+		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 	}
-	return &ProtocolError{Response: line, Status: status, Code: code, Message: text}
+	if rest = strings.TrimLeft(rest, " "); rest != "" && (status != "OK" || strings.ContainsAny(rest, "\"{\r\n\x00")) {
+		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
+	}
+	return status, code, message, nil
 }
 
-// responseCodeEnd returns the index of the parenthesis that closes the
-// response code s starts with, past any quoted string inside it, such as the
-// one of a TAG, or -1 when the line ends first.
-func responseCodeEnd(s string) int {
-	quoted := false
-	for i := 1; i < len(s); i++ {
-		switch {
-		case quoted && s[i] == '\\':
-			i++
-		case s[i] == '"':
-			quoted = !quoted
-		case !quoted && s[i] == ')':
-			return i
+// readResponseCode reads a code after its opening parenthesis. RFC 5804 §4
+// allows nested lists and strings in extensions. Consume unknown arguments so
+// a literal in an argument cannot be mistaken for a response to the next
+// command.
+func (c *Client) readResponseCode(rest string) (string, string, error) {
+	end := strings.IndexAny(rest, " ()\"{")
+	if end < 0 {
+		return "", "", fmt.Errorf("managesieveclient: unclosed response code")
+	}
+	name := rest[:end]
+	if name == "" || name[0] == '/' || strings.ContainsAny(name, "\t\r\n\x00\\") {
+		return "", "", fmt.Errorf("managesieveclient: malformed response code")
+	}
+	name = strings.ToUpper(name)
+	rest = rest[end:]
+
+	// REFERRAL takes a Sieve URI, whose authority can itself contain parentheses.
+	// The URI has no spaces, so only the last ')' in that token closes the code.
+	const sieveScheme = "sieve://"
+	if name == "REFERRAL" && strings.HasPrefix(rest, " ") {
+		arg := strings.TrimLeft(rest, " ")
+		atom, _, _ := strings.Cut(arg, " ")
+		if len(atom) > len(sieveScheme) && strings.EqualFold(atom[:len(sieveScheme)], sieveScheme) &&
+			strings.HasSuffix(atom, ")") && !strings.ContainsAny(atom, "\t\r\n\x00\"{") {
+			return name, arg[len(atom):], nil
 		}
 	}
-	return -1
+
+	depth := 1
+	firstInGroup := false
+	for rest != "" {
+		if rest[0] == ')' {
+			depth--
+			rest = rest[1:]
+			if depth == 0 {
+				return name, rest, nil
+			}
+			firstInGroup = false
+			continue
+		}
+		if !firstInGroup {
+			if rest[0] != ' ' {
+				return "", "", fmt.Errorf("managesieveclient: malformed response code arguments")
+			}
+			rest = strings.TrimLeft(rest, " ")
+			if rest == "" || rest[0] == ')' {
+				return "", "", fmt.Errorf("managesieveclient: missing response code argument")
+			}
+		}
+		firstInGroup = false
+		switch {
+		case startsString(rest):
+			_, tail, err := c.readString(rest)
+			if err != nil {
+				return "", "", err
+			}
+			rest = tail
+		case rest[0] == '(':
+			depth++
+			firstInGroup = true
+			rest = rest[1:]
+		default:
+			end := strings.IndexAny(rest, " ()\"{")
+			if end < 0 {
+				return "", "", fmt.Errorf("managesieveclient: unclosed response code")
+			}
+			rest = rest[end:]
+		}
+	}
+	return "", "", fmt.Errorf("managesieveclient: unclosed response code")
 }
 
 // readString reads the string s starts with (RFC 5804 §4) and returns its
@@ -90,7 +171,7 @@ func responseCodeEnd(s string) int {
 // literal's header ends s, and its octets and the rest of its line are read
 // from the connection. A string longer than MaxStringSize is refused, a
 // literal before any of its octets are read.
-func (c *Client) readString(ctx context.Context, s string) (value, rest string, err error) {
+func (c *Client) readString(s string) (value, rest string, err error) {
 	if strings.HasPrefix(s, `"`) {
 		return c.readQuoted(s)
 	}
@@ -102,12 +183,11 @@ func (c *Client) readString(ctx context.Context, s string) (value, rest string, 
 		return "", "", err
 	}
 	octets := make([]byte, n)
-	c.armReadDeadline(ctx)
 	if _, err := io.ReadFull(c.reader, octets); err != nil {
 		return "", "", err
 	}
 	c.trace("S: ", fmt.Sprintf("[%d octets]", n))
-	if rest, err = c.readLine(ctx); err != nil {
+	if rest, err = c.readLine(); err != nil {
 		return "", "", err
 	}
 	return string(octets), rest, nil
@@ -158,14 +238,14 @@ func (c *Client) literalSize(header string) (int, error) {
 // readCapability reads a capability line (RFC 5804 §1.7): a name and an
 // optional value, each a string. A name or a value that is not one is taken
 // as it is, as some servers leave them unquoted.
-func (c *Client) readCapability(ctx context.Context, line string) (name, value string, err error) {
+func (c *Client) readCapability(line string) (name, value string, err error) {
 	line = strings.TrimSpace(line)
 	if line == "" {
 		return "", "", nil
 	}
 	var rest string
 	if startsString(line) {
-		if name, rest, err = c.readString(ctx, line); err != nil {
+		if name, rest, err = c.readString(line); err != nil {
 			return "", "", err
 		}
 	} else {
@@ -175,7 +255,7 @@ func (c *Client) readCapability(ctx context.Context, line string) (name, value s
 	if !startsString(rest) {
 		return name, rest, nil
 	}
-	if value, _, err = c.readString(ctx, rest); err != nil {
+	if value, _, err = c.readString(rest); err != nil {
 		return "", "", err
 	}
 	return name, value, nil
