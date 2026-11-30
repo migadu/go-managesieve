@@ -90,9 +90,9 @@ func closed(c *managesieveclient.Client) bool {
 // escaping only a quote and a backslash, or as a literal when a quoted string
 // cannot hold it.
 func TestCommandsNameAScriptAsTheServerReadsIt(t *testing.T) {
-	long := strings.Repeat("n", 1023)
-	escapedAtLimit := strings.Repeat("n", 1020) + `"`
-	escapedOverLimit := strings.Repeat("n", 1021) + `"`
+	long := strings.Repeat("n", 1025)
+	escapedAtLimit := strings.Repeat("n", 1022) + `"`
+	escapedOverLimit := strings.Repeat("n", 1023) + `"`
 	names := []struct{ name, wire string }{
 		{`Kept "by hand" \ here`, `"Kept \"by hand\" \\ here"`},
 		{"Family 👨‍👩‍👧", "\"Family 👨‍👩‍👧\""},
@@ -101,10 +101,10 @@ func TestCommandsNameAScriptAsTheServerReadsIt(t *testing.T) {
 		{"ends\r\n", "{6+}\r\nends\r\n"},
 		{"caf\xe9", "{4+}\r\ncaf\xe9"},
 		{"nul\x00", "{4+}\r\nnul\x00"},
-		{strings.Repeat("n", 1022), `"` + strings.Repeat("n", 1022) + `"`},
-		{long, "{1023+}\r\n" + long},
-		{escapedAtLimit, `"` + strings.Repeat("n", 1020) + `\""`},
-		{escapedOverLimit, "{1022+}\r\n" + escapedOverLimit},
+		{strings.Repeat("n", 1024), `"` + strings.Repeat("n", 1024) + `"`},
+		{long, "{1025+}\r\n" + long},
+		{escapedAtLimit, `"` + strings.Repeat("n", 1022) + `\""`},
+		{escapedOverLimit, "{1024+}\r\n" + escapedOverLimit},
 	}
 	commands := []struct {
 		verb string

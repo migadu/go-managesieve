@@ -9,7 +9,7 @@ import (
 )
 
 // maxQuoted is the longest quoted string RFC 5804 §4 allows, in octets
-// including its surrounding quotes. A longer string goes as a literal.
+// between its quotes. A longer string goes as a literal.
 const maxQuoted = 1024
 
 // command is a command being put together: what goes on the wire, and the
@@ -40,7 +40,7 @@ func (cmd *command) atom(s string) *command {
 // allows goes as a literal.
 func (cmd *command) str(s string) *command {
 	q := managesieve.Quote(s)
-	if !utf8.ValidString(s) || strings.ContainsAny(s, "\x00\r\n") || len(q) > maxQuoted {
+	if !utf8.ValidString(s) || strings.ContainsAny(s, "\x00\r\n") || len(q)-2 > maxQuoted {
 		return cmd.literal(s)
 	}
 	cmd.wire.WriteString(" " + q)
@@ -52,7 +52,7 @@ func (cmd *command) str(s string) *command {
 // otherwise, traced as [REDACTED].
 func (cmd *command) secret(s string) *command {
 	q := managesieve.Quote(s)
-	if !utf8.ValidString(s) || strings.ContainsAny(s, "\x00\r\n") || len(q) > maxQuoted {
+	if !utf8.ValidString(s) || strings.ContainsAny(s, "\x00\r\n") || len(q)-2 > maxQuoted {
 		cmd.wire.WriteString(" {" + strconv.Itoa(len(s)) + "+}\r\n" + s)
 	} else {
 		cmd.wire.WriteString(" " + q)
