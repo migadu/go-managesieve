@@ -75,6 +75,49 @@ func TestBareServerRefusalsRemainTyped(t *testing.T) {
 	}
 }
 
+// RFC 5804 §4 has a response's text be one string. Bare text that ends in a
+// literal's header is none, and leaves the client unable to tell whether the
+// literal's octets follow: were they read as the next response, a server
+// could answer a command it has not been sent. Such a line is refused and the
+// connection closed, whatever the status.
+func TestABareStatusTextEndingInALiteralHeaderClosesTheConnection(t *testing.T) {
+	for _, tc := range []struct{ name, reply string }{
+		{"NO", "NO refused {4}\r\nOK\r\n"},
+		{"NO with code", "NO (TRYLATER) refused {4+}\r\nOK\r\n"},
+		{"OK", "OK done {4}\r\nOK\r\n"},
+		{"BYE", "BYE closing {4}\r\nOK\r\n"},
+		{"spaces after the header", "NO refused {4}  \r\nOK\r\n"},
+		{"no digits", "NO refused {}\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n", tc.reply, "NO \"the answer to the next command\"\r\n")
+			first := c.Noop(ctx)
+			var perr *managesieveclient.ProtocolError
+			if first == nil || errors.As(first, &perr) && perr.Status != "" {
+				t.Fatalf("Noop = %v, then %v; want a malformed response", first, c.Noop(ctx))
+			}
+			if !closed(c) {
+				t.Error("the connection was left open, out of step")
+			}
+		})
+	}
+}
+
+// Braces elsewhere in bare text, and a literal that is the whole text, as
+// RFC 5804 frames it, are read as before.
+func TestABareStatusTextMayHoldBraces(t *testing.T) {
+	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n",
+		"NO Script {main} not found\r\n", "NO see {5} below\r\n", "NO {7}\r\nrefused\r\n", "OK\r\n")
+	for _, want := range []string{"Script {main} not found", "see {5} below", "refused"} {
+		if err := refusal(t, c.Noop(ctx), ""); err.Message != want {
+			t.Errorf("message = %q, want %q", err.Message, want)
+		}
+	}
+	if err := c.Noop(ctx); err != nil {
+		t.Errorf("the next command: %v", err)
+	}
+}
+
 func TestReferralAuthorityCanContainParentheses(t *testing.T) {
 	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n",
 		"BYE (REFERRAL sieve://user(a)@example.com) \"redirected\"\r\n")
