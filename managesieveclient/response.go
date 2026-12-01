@@ -83,15 +83,30 @@ func (c *Client) parseStatus(line string) (status, code, message string, err err
 		return "", "", "", err
 	}
 
-	// Some deployed servers append plain prose after the quoted OK greeting.
-	// Do not accept a second string or the start of another literal there.
+	// Some deployed servers append plain prose after the quoted OK greeting,
+	// quoting words in it too. A quoted string cannot hide a line end, but a
+	// literal's header ending the line would leave its octets to be read as
+	// the next response: refuse that, and control characters.
 	if rest != "" && rest[0] != ' ' {
 		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 	}
-	if rest = strings.TrimLeft(rest, " "); rest != "" && (status != "OK" || strings.ContainsAny(rest, "\"{\r\n\x00")) {
+	if rest = strings.TrimLeft(rest, " "); rest != "" && (status != "OK" || strings.ContainsAny(rest, "\r\n\x00") || endsInLiteralHeader(rest)) {
 		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 	}
 	return status, code, message, nil
+}
+
+// endsInLiteralHeader reports whether s ends in what could be a literal's
+// header, "{N}" or "{N+}", erring on the side of one: its digits may be
+// missing, and spaces may follow it.
+func endsInLiteralHeader(s string) bool {
+	s = strings.TrimRight(s, " ")
+	i := strings.LastIndexByte(s, '{')
+	if i < 0 || !strings.HasSuffix(s, "}") {
+		return false
+	}
+	digits := strings.TrimSuffix(s[i+1:len(s)-1], "+")
+	return strings.Trim(digits, "0123456789") == ""
 }
 
 // readResponseCode reads a code after its opening parenthesis. RFC 5804 §4
