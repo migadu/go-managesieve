@@ -47,8 +47,12 @@ type Options struct {
 	// STARTTLS selects the STARTTLS upgrade path (see TLSConfig).
 	STARTTLS bool
 
-	// MaxLineLength bounds a single response line, so a server that never
-	// sends a newline cannot grow the read buffer without limit. Default 8192.
+	// MaxLineLength bounds a response line but for its quoted strings, so a
+	// server that never sends a newline cannot grow the read buffer without
+	// limit. A quoted string is bounded by MaxStringSize instead, and the
+	// quoted strings of a line take at most 2 × MaxStringSize octets
+	// between them, as many as one string with every octet escaped. Default
+	// 8192.
 	MaxLineLength int
 
 	// MaxCapabilityLines bounds the total number of lines accepted in a
@@ -59,7 +63,8 @@ type Options struct {
 	// MaxStringSize bounds the decoded length of a string the server sends:
 	// a script GetScript reads, a script name, a capability value, the text
 	// of a response. A literal longer than this is refused before any of its
-	// octets are read. Default 1 MiB.
+	// octets are read, and a quoted one as soon as it is past it, however
+	// long its line. Default 1 MiB.
 	MaxStringSize int
 
 	// MaxScripts bounds the number of scripts ListScripts accepts. Default
@@ -534,20 +539,61 @@ func (c *Client) writeCmd(line string) error {
 	return c.writer.Flush()
 }
 
+// readLine reads a CRLF-terminated line, excluding the line break. Its
+// octets outside quoted strings, the quotes included, are bounded by
+// MaxLineLength. Each quoted string is bounded by MaxStringSize once its
+// escapes are undone, as readQuoted undoes them, and all of them together by
+// 2 × MaxStringSize octets as sent. readLine takes every quote for a string's
+// delimiter, which the parser may not: however the parser reads the line, it
+// is no longer than MaxLineLength + 2 × MaxStringSize.
 func (c *Client) readLine() (string, error) {
-	return c.readLineLimit(c.maxLine)
-}
+	var (
+		line    []byte
+		scanned int // octets of line counted
+		plain   int // octets outside quoted strings
+		quoted  int // octets inside quoted strings, as sent
+		decoded int // octets of the quoted string being read, unescaped
 
-// readLineLimit reads a CRLF-terminated line of at most limit octets,
-// excluding the line break.
-func (c *Client) readLineLimit(limit int) (string, error) {
-	var line []byte
+		inQuote, escaped bool
+	)
 	for {
 		chunk, err := c.reader.ReadSlice('\n')
-		if len(chunk)-2 > limit-len(line) {
+		line = append(line, chunk...)
+		// Count neither the line break nor a CR that may begin one.
+		end := len(line)
+		if err == nil {
+			end--
+		}
+		if end > scanned && line[end-1] == '\r' {
+			end--
+		}
+		for _, b := range line[scanned:end] {
+			switch {
+			case !inQuote:
+				plain++
+				inQuote, decoded = b == '"', 0
+			case escaped:
+				escaped = false
+				quoted++
+				decoded++
+			case b == '\\':
+				escaped = true
+				quoted++
+			case b == '"':
+				inQuote = false
+				plain++
+			default:
+				quoted++
+				decoded++
+			}
+			if decoded > c.maxString {
+				return "", fmt.Errorf("managesieveclient: string exceeds the %d-octet limit", c.maxString)
+			}
+		}
+		scanned = end
+		if plain > c.maxLine || quoted-c.maxString > c.maxString {
 			return "", errors.New("managesieveclient: response line too long")
 		}
-		line = append(line, chunk...)
 		switch err {
 		case bufio.ErrBufferFull:
 			continue

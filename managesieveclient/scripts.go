@@ -86,8 +86,8 @@ func (c *Client) ListScripts(ctx context.Context) ([]managesieve.ScriptInfo, err
 var ErrNoScript = errors.New("managesieveclient: GETSCRIPT answered OK without a script")
 
 // GetScript reads the script stored under name (RFC 5804 §2.9). A script
-// longer than Options.MaxStringSize is refused. A server sends it as a literal
-// or as a quoted string; a quoted one can take a line up to twice that, as
+// longer than Options.MaxStringSize is refused, whether the server sends it as
+// a literal or as a quoted string, which can take a line up to twice that, as
 // each quote or backslash in it is escaped.
 func (c *Client) GetScript(ctx context.Context, name string) (string, error) {
 	var script string
@@ -96,7 +96,7 @@ func (c *Client) GetScript(ctx context.Context, name string) (string, error) {
 		if err := c.send(newCommand("GETSCRIPT").str(name)); err != nil {
 			return err
 		}
-		line, err := c.readLineLimit(max(c.maxLine, 2*c.maxString+2))
+		line, err := c.readLine()
 		if err != nil {
 			return err
 		}
