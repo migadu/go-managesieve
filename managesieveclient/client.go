@@ -539,13 +539,14 @@ func (c *Client) writeCmd(line string) error {
 	return c.writer.Flush()
 }
 
-// readLine reads a CRLF-terminated line, excluding the line break. Its
-// octets outside quoted strings, the quotes included, are bounded by
-// MaxLineLength. Each quoted string is bounded by MaxStringSize once its
-// escapes are undone, as readQuoted undoes them, and all of them together by
-// 2 × MaxStringSize octets as sent. readLine takes every quote for a string's
-// delimiter, which the parser may not: however the parser reads the line, it
-// is no longer than MaxLineLength + 2 × MaxStringSize.
+// readLine reads a line, excluding its line end: an LF, and the CR before it
+// when there is one, as some servers end their lines without. Its octets
+// outside quoted strings, the quotes included, are bounded by MaxLineLength.
+// Each quoted string is bounded by MaxStringSize once its escapes are undone,
+// as readQuoted undoes them, and all of them together by 2 × MaxStringSize
+// octets as sent. readLine takes every quote for a string's delimiter, which
+// the parser may not: however the parser reads the line, it is no longer than
+// MaxLineLength + 2 × MaxStringSize.
 func (c *Client) readLine() (string, error) {
 	var (
 		line    []byte
@@ -559,7 +560,7 @@ func (c *Client) readLine() (string, error) {
 	for {
 		chunk, err := c.reader.ReadSlice('\n')
 		line = append(line, chunk...)
-		// Count neither the line break nor a CR that may begin one.
+		// Count neither the line end nor a CR that may begin one.
 		end := len(line)
 		if err == nil {
 			end--
@@ -595,12 +596,11 @@ func (c *Client) readLine() (string, error) {
 			return "", errors.New("managesieveclient: response line too long")
 		}
 		switch err {
-		case bufio.ErrBufferFull:
-			continue
 		case nil:
-			if len(line) < 2 || line[len(line)-2] != '\r' {
-				return "", errors.New("managesieveclient: response line missing CRLF")
-			}
+			response := string(line[:scanned])
+			c.trace("S: ", response)
+			return response, nil
+		case bufio.ErrBufferFull:
 		case io.EOF:
 			if len(line) != 0 {
 				return "", io.ErrUnexpectedEOF
@@ -609,9 +609,5 @@ func (c *Client) readLine() (string, error) {
 		default:
 			return "", err
 		}
-		break
 	}
-	response := string(line[:len(line)-2])
-	c.trace("S: ", response)
-	return response, nil
 }
