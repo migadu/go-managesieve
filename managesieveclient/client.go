@@ -333,10 +333,30 @@ func (c *Client) StartTLS(ctx context.Context, cfg *tls.Config) error {
 // a proxy impersonating a user via master credentials passes the target user
 // as identity. Credentials the server refuses are a *ProtocolError with
 // Status "NO".
+//
+// RFC 5804 §2.1 has a server send its capabilities again only once a SASL
+// security layer is set up, which PLAIN never sets up; some servers send them
+// anyway, before the OK. Such lines are read as a capability block is, within
+// Options.MaxCapabilityLines, and on OK they replace Capabilities.
 func (c *Client) AuthenticatePlain(ctx context.Context, identity, username, password string) error {
 	payload := identity + "\x00" + username + "\x00" + password
 	enc := base64.StdEncoding.EncodeToString([]byte(payload))
-	return c.simple(ctx, newCommand(`AUTHENTICATE "PLAIN"`).secret(enc))
+	return c.do(ctx, func() error {
+		if err := c.send(newCommand(`AUTHENTICATE "PLAIN"`).secret(enc)); err != nil {
+			return err
+		}
+		caps, lines, status, err := c.readCapabilities()
+		if err != nil {
+			return err
+		}
+		if err := c.readStatus(status); err != nil {
+			return err
+		}
+		if lines > 0 {
+			c.caps = caps
+		}
+		return nil
+	})
 }
 
 // Cmd sends a single command line and returns the server's single-line
@@ -474,26 +494,38 @@ func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
 // (the greeting, a CAPABILITY response, or the post-STARTTLS re-issue),
 // replacing the stored capability map.
 func (c *Client) readCapabilityBlock() error {
-	caps := make(map[string]string)
-	for i := 0; ; i++ {
-		if i >= c.maxCaps {
-			return errors.New("managesieveclient: capability block too long")
+	caps, _, status, err := c.readCapabilities()
+	if err != nil {
+		return err
+	}
+	if err := c.readStatus(status); err != nil {
+		return err
+	}
+	c.caps = caps
+	c.greeting = status
+	return nil
+}
+
+// readCapabilities reads capability lines up to the status response that
+// ends them, at most MaxCapabilityLines lines with it. It returns the
+// capabilities, the number of lines before the status response, and the
+// status response's line, for the caller to read.
+func (c *Client) readCapabilities() (caps map[string]string, lines int, status string, err error) {
+	caps = make(map[string]string)
+	for ; ; lines++ {
+		if lines >= c.maxCaps {
+			return nil, 0, "", errors.New("managesieveclient: capability block too long")
 		}
 		line, err := c.readLine()
 		if err != nil {
-			return err
+			return nil, 0, "", err
 		}
 		if isStatusLine(line) {
-			if err := c.readStatus(line); err != nil {
-				return err
-			}
-			c.caps = caps
-			c.greeting = line
-			return nil
+			return caps, lines, line, nil
 		}
 		name, value, err := c.readCapability(line)
 		if err != nil {
-			return err
+			return nil, 0, "", err
 		}
 		if name != "" {
 			caps[strings.ToUpper(name)] = value
