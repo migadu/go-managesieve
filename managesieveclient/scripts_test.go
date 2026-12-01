@@ -177,3 +177,64 @@ func TestStartTLSVerifiesTheCertificate(t *testing.T) {
 		t.Fatalf("AuthenticatePlain over TLS: %v", err)
 	}
 }
+
+// RFC 5804 §2.1 has a server send its capabilities after AUTHENTICATE when a
+// SASL security layer is set up; some send them anyway, before the OK. They
+// are read as a capability block is, and replace the capabilities held.
+func TestAuthenticatePlainReadsCapabilitiesBeforeItsStatus(t *testing.T) {
+	before := map[string]string{"SASL": "PLAIN", "STARTTLS": ""}
+	after := map[string]string{"IMPLEMENTATION": "Example", "SIEVE": "fileinto vacation"}
+	c, ctx, _ := scripted(t, managesieveclient.Options{}, "\"SASL\" \"PLAIN\"\r\n\"STARTTLS\"\r\nOK\r\n",
+		"\"SIEVE\" \"fileinto\"\r\nNO \"Authentication failed\"\r\n",
+		"OK\r\n",
+		"\"IMPLEMENTATION\" \"Example\"\r\n\"SIEVE\" \"fileinto\" \"vacation\"\r\nOK (SASL \"\") \"Logged in\"\r\n",
+		"OK\r\n")
+	refusal(t, c.AuthenticatePlain(ctx, "", "ada@example.com", "wrong"), "")
+	if got := c.Capabilities(); !reflect.DeepEqual(got, before) {
+		t.Errorf("capabilities after a NO = %q, want %q", got, before)
+	}
+	if err := c.AuthenticatePlain(ctx, "", "ada@example.com", "right"); err != nil {
+		t.Fatalf("an OK alone: %v", err)
+	}
+	if got := c.Capabilities(); !reflect.DeepEqual(got, before) {
+		t.Errorf("capabilities after an OK alone = %q, want %q", got, before)
+	}
+	if err := c.AuthenticatePlain(ctx, "", "ada@example.com", "right"); err != nil {
+		t.Fatalf("capabilities before the OK: %v", err)
+	}
+	if got := c.Capabilities(); !reflect.DeepEqual(got, after) {
+		t.Errorf("capabilities = %q, want %q", got, after)
+	}
+	if err := c.Noop(ctx); err != nil {
+		t.Errorf("the next command: %v", err)
+	}
+}
+
+// Capabilities before AUTHENTICATE's status are bounded as a capability block
+// is, and so is the exchange as a whole; a line that is no capability is
+// refused.
+func TestAuthenticatePlainBoundsTheCapabilitiesBeforeItsStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply string
+		opts        managesieveclient.Options
+	}{
+		{"too many lines", "\"A\"\r\n\"B\"\r\n\"C\"\r\nOK\r\n", managesieveclient.Options{MaxCapabilityLines: 3}},
+		{"too many octets", strings.Repeat("\"CAPABILITY\"\r\n", 8) + "OK\r\n", managesieveclient.Options{MaxResponseBytes: 64}},
+		{"malformed line", "\"CAP\" \"a\" b\r\nOK\r\n", managesieveclient.Options{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ctx, _ := scripted(t, tc.opts, "OK\r\n", tc.reply)
+			if err := c.AuthenticatePlain(ctx, "", "ada@example.com", "pass"); err == nil || isRefusal(err) {
+				t.Fatalf("AuthenticatePlain = %v, want an error that is no NO", err)
+			}
+			if !closed(c) {
+				t.Error("the connection was left open, out of step")
+			}
+		})
+	}
+}
+
+func isRefusal(err error) bool {
+	var perr *managesieveclient.ProtocolError
+	return errors.As(err, &perr) && perr.Status == "NO"
+}
