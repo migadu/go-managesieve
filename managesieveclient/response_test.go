@@ -84,6 +84,22 @@ func TestReferralAuthorityCanContainParentheses(t *testing.T) {
 	}
 }
 
+// Some servers run an OK's text on past its string, quoting words in it or
+// putting braces there. The text is read as prose, but for a literal's header
+// at the end of the line, whose octets would follow.
+func TestStatusTextRunsOnPastItsString(t *testing.T) {
+	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK \"Example\" ready, say \"hi\".\r\n",
+		"OK \"done\" see {RFC 5804} \"2.13\"\r\n", "OK (WARNINGS) \"line 1\" {3} \"x\" {5}x\r\n", "OK\r\n")
+	if got := c.Greeting(); got != `OK "Example" ready, say "hi".` {
+		t.Errorf("greeting = %q", got)
+	}
+	for i := range 3 {
+		if err := c.Noop(ctx); err != nil {
+			t.Fatalf("NOOP %d: %v", i+1, err)
+		}
+	}
+}
+
 func TestMalformedStatusFramingClosesTheConnection(t *testing.T) {
 	for _, tc := range []struct{ name, reply string }{
 		{"unclosed nested code", "NO (X-TEST (ARG 3)\r\n"},
@@ -91,6 +107,12 @@ func TestMalformedStatusFramingClosesTheConnection(t *testing.T) {
 		{"oversized literal argument", "NO (X-TEST {5}\r\n"},
 		{"oversized bare message", "NO refused\r\n"},
 		{"second string on OK", "OK \"done\" {3}\r\n"},
+		{"literal after text on OK", "OK \"done\" \"see\" {3+}\r\n"},
+		{"literal and spaces after text on OK", "OK \"done\" see {3}  \r\n"},
+		{"empty literal header after text on OK", "OK \"done\" see {}\r\n"},
+		{"NUL after string on OK", "OK \"done\" a\x00b\r\n"},
+		{"CR after string on OK", "OK \"done\" a\rb\r\n"},
+		{"second string on NO", "NO \"done\" \"more\"\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, ctx, _ := scripted(t, managesieveclient.Options{MaxStringSize: 4}, "OK\r\n", tc.reply)
