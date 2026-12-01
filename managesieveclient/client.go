@@ -11,8 +11,9 @@
 // the context passed to them: a deadline is applied to the socket, and a
 // cancellation forces the in-flight read/write to unblock immediately. Line
 // reads are bounded by Options.MaxLineLength, capability blocks by
-// Options.MaxCapabilityLines, and every string the server sends by
-// Options.MaxStringSize.
+// Options.MaxCapabilityLines, every string the server sends by
+// Options.MaxStringSize, and all it sends in answer to one command by
+// Options.MaxResponseBytes.
 //
 // A server BYE, an I/O or framing error, or a cancelled context closes the
 // connection. Every later command returns the error that closed it. A complete
@@ -29,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -96,17 +98,19 @@ type Options struct {
 
 // Client is a ManageSieve client connection.
 type Client struct {
-	conn       net.Conn
-	reader     *bufio.Reader
-	writer     *bufio.Writer
-	maxLine    int
-	maxCaps    int
-	maxString  int
-	maxScripts int
-	debug      io.Writer
-	onWarning  func(string)
-	caps       map[string]string
-	greeting   string
+	conn        net.Conn
+	src         *exchangeReader // what reader reads from
+	reader      *bufio.Reader
+	writer      *bufio.Writer
+	maxLine     int
+	maxCaps     int
+	maxString   int
+	maxScripts  int
+	maxResponse int
+	debug       io.Writer
+	onWarning   func(string)
+	caps        map[string]string
+	greeting    string
 
 	// err is set once the connection is closed: the error that closed it,
 	// returned by every later command.
@@ -198,6 +202,13 @@ func NewClient(ctx context.Context, rawConn net.Conn, opts Options) (*Client, er
 	if maxScripts <= 0 {
 		maxScripts = 1024
 	}
+	maxResponse := opts.MaxResponseBytes
+	if maxResponse <= 0 {
+		maxResponse = math.MaxInt
+		if maxString <= (math.MaxInt-64<<10)/2 {
+			maxResponse = 2*maxString + 64<<10
+		}
+	}
 
 	conn := rawConn
 	var implicitTLS *tls.Conn
@@ -207,16 +218,17 @@ func NewClient(ctx context.Context, rawConn net.Conn, opts Options) (*Client, er
 	}
 
 	c := &Client{
-		conn:       conn,
-		reader:     bufio.NewReader(conn),
-		writer:     bufio.NewWriter(conn),
-		maxLine:    maxLine,
-		maxCaps:    maxCaps,
-		maxString:  maxString,
-		maxScripts: maxScripts,
-		debug:      opts.Debug,
-		onWarning:  opts.OnWarning,
+		conn:        conn,
+		writer:      bufio.NewWriter(conn),
+		maxLine:     maxLine,
+		maxCaps:     maxCaps,
+		maxString:   maxString,
+		maxScripts:  maxScripts,
+		maxResponse: maxResponse,
+		debug:       opts.Debug,
+		onWarning:   opts.OnWarning,
 	}
+	c.readFrom(conn)
 
 	err := c.runExchange(ctx, func() error {
 		if implicitTLS != nil {
@@ -373,8 +385,10 @@ func (c *Client) runExchange(ctx context.Context, exchange func() error) (err er
 			return err
 		}
 	}
+	c.src.left = c.maxResponse
 	stop := c.guard(ctx)
 	defer func() {
+		c.src.left = -1
 		stop()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			err = ctxErr
@@ -424,6 +438,7 @@ func (c *Client) guard(ctx context.Context) func() {
 }
 
 func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
+	c.src.left = c.maxResponse
 	if err := c.send(newCommand("STARTTLS")); err != nil {
 		return err
 	}
@@ -438,7 +453,9 @@ func (c *Client) startTLS(ctx context.Context, cfg *tls.Config) error {
 	c.conn = tconn
 	// Fresh reader/writer over the TLS conn; any plaintext buffered after the
 	// OK response is discarded (guards against STARTTLS response injection).
-	c.reader = bufio.NewReader(tconn)
+	// The capabilities sent over TLS are an exchange of their own.
+	c.readFrom(tconn)
+	c.src.left = c.maxResponse
 	c.writer = bufio.NewWriter(tconn)
 
 	// RFC 5804 §2.2: the server re-issues the capability block after TLS.
@@ -474,6 +491,39 @@ func (c *Client) readCapabilityBlock() error {
 			caps[strings.ToUpper(name)] = value
 		}
 	}
+}
+
+// readFrom has the client read conn, through an exchangeReader that is not
+// counting until an exchange starts.
+func (c *Client) readFrom(conn net.Conn) {
+	c.src = &exchangeReader{conn: conn, limit: c.maxResponse, left: -1}
+	c.reader = bufio.NewReader(c.src)
+}
+
+// exchangeReader reads from the connection at most left octets more, while
+// an exchange runs, and fails once they are read: the server has sent more
+// than Options.MaxResponseBytes. It reads what the protocol does, so a TLS
+// handshake is not counted. Between exchanges, left is negative and
+// exchangeReader counts nothing, for a relay that reads on after a hand-off.
+type exchangeReader struct {
+	conn  net.Conn
+	limit int
+	left  int
+}
+
+func (r *exchangeReader) Read(p []byte) (int, error) {
+	if r.left < 0 {
+		return r.conn.Read(p)
+	}
+	if r.left == 0 {
+		return 0, fmt.Errorf("%w: the server sent more than %d octets", ErrResponseTooLarge, r.limit)
+	}
+	if len(p) > r.left {
+		p = p[:r.left]
+	}
+	n, err := r.conn.Read(p)
+	r.left -= n
+	return n, err
 }
 
 func (c *Client) writeCmd(line string) error {
