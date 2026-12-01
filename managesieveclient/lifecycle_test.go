@@ -144,7 +144,7 @@ func TestResponseLineRequiresCRLF(t *testing.T) {
 
 func TestResponseLineAtLimitWithSplitCRLF(t *testing.T) {
 	const limit = 4095
-	line := `OK "` + strings.Repeat("x", limit-len(`OK ""`)) + `"`
+	line := `OK (X-TEST ` + strings.Repeat("x", limit-len(`OK (X-TEST )`)) + `)`
 	ctx := context.Background()
 	c, err := managesieveclient.NewClient(ctx, &readsConn{reads: []any{"OK\r\n", line + "\r", "\n"}}, managesieveclient.Options{MaxLineLength: limit})
 	if err != nil {
