@@ -69,9 +69,12 @@ func (c *Client) parseStatus(line string) (status, code, message string, err err
 	}
 
 	// The bundled server and other deployments can send bare diagnostics.
-	// Keep treating a leading quote or brace as protocol framing.
+	// Keep treating a leading quote or brace as protocol framing. RFC 5804
+	// has the text be one string: bare text ending in a literal's header is
+	// none, and whether the literal's octets follow cannot be told. Refuse
+	// it, so that they are not read as the next response.
 	if !startsString(rest) {
-		if strings.ContainsAny(rest, "\r\n\x00") || strings.HasPrefix(rest, ")") || strings.HasPrefix(rest, "\t") {
+		if strings.ContainsAny(rest, "\r\n\x00") || strings.HasPrefix(rest, ")") || strings.HasPrefix(rest, "\t") || endsInLiteralHeader(rest) {
 			return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 		}
 		if len(rest) > c.maxString {
