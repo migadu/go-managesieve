@@ -126,10 +126,35 @@ func TestCapabilitiesAcceptValidQuotedLiteralAndUnquotedForms(t *testing.T) {
 	}
 }
 
+// Some servers send a capability's list, such as NOTIFY's methods, as a
+// string for each item. Its items are joined with a space, as RFC 5804 sends
+// such a list in one string; an empty string adds none.
+func TestCapabilityWithSeveralValueStrings(t *testing.T) {
+	c, _, _ := scripted(t, managesieveclient.Options{},
+		"\"NOTIFY\" \"mailto\" \"xmpp\"\r\n"+
+			"SIEVE \"fileinto\"  \"vacation\" \"im\\\"port\"  \r\n"+
+			"\"X-LITERAL\" {3}\r\nabc \"def\"\r\n"+
+			"\"X-EMPTY\" \"\" \"x\" \"\"\r\n"+
+			"OK\r\n")
+	want := map[string]string{
+		"NOTIFY":    "mailto xmpp",
+		"SIEVE":     `fileinto vacation im"port`,
+		"X-LITERAL": "abc def",
+		"X-EMPTY":   "x",
+	}
+	if got := c.Capabilities(); !reflect.DeepEqual(got, want) {
+		t.Errorf("capabilities = %q, want %q", got, want)
+	}
+}
+
 func TestMalformedCapabilityFramingClosesTheConnection(t *testing.T) {
 	for _, tc := range []struct{ name, reply string }{
-		{"trailing quoted value", "\"CAP\" \"val\" \"extra\"\r\nOK\r\n"},
+		{"values past the limit together", "\"CAP\" \"ab\" \"cd\"\r\nOK\r\n"},
+		{"missing space between values", "\"CAP\" \"a\"\"b\"\r\nOK\r\n"},
+		{"text after values", "\"CAP\" \"a\" \"b\" c\r\nOK\r\n"},
+		{"unclosed second value", "\"CAP\" \"a\" \"b\r\nOK\r\n"},
 		{"trailing literal after quoted value", "\"CAP\" \"val\" {3}\r\nabc\r\nOK\r\n"},
+		{"trailing literal after values", "\"CAP\" \"a\" \"b\" {3}\r\nabc\r\nOK\r\n"},
 		{"trailing text after literal value", "\"CAP\" {3}\r\nval extra\r\nOK\r\n"},
 		{"missing space between quoted name and value", "\"CAP\"\"val\"\r\nOK\r\n"},
 		{"missing space after literal name", "{3}\r\nCAP\"val\"\r\nOK\r\n"},
