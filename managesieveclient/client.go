@@ -64,6 +64,18 @@ type Options struct {
 	// 1024.
 	MaxScripts int
 
+	// MaxResponseBytes bounds the octets read in one exchange: all a server
+	// sends in answer to one command, its lines, literals and capability
+	// lines together. The greeting is one exchange; so is the answer to
+	// STARTTLS, and so are the capabilities the server sends once TLS is
+	// set up. The TLS handshake, which crypto/tls bounds, is not counted:
+	// the octets are counted as the protocol reads them. A server that sends
+	// more is not read on: the client closes the connection, with an error
+	// that wraps ErrResponseTooLarge. Default 2 × MaxStringSize + 64 KiB,
+	// room for the longest script a server can send, quoted with every
+	// octet escaped, and the lines around it.
+	MaxResponseBytes int
+
 	// Dialer, when set, establishes the TCP connection. Use it to bind a
 	// source address, set keep-alive, emit PROXY-protocol via a custom
 	// DialContext, etc. Default: &net.Dialer{}.
@@ -137,6 +149,11 @@ func (e *ProtocolError) Error() string {
 	}
 	return s
 }
+
+// ErrResponseTooLarge reports an exchange in which the server sent more than
+// Options.MaxResponseBytes. The client stops reading and closes the
+// connection.
+var ErrResponseTooLarge = errors.New("managesieveclient: response exceeds MaxResponseBytes")
 
 // isNo reports whether err is a NO the server completed: the one failure
 // that leaves the session usable.
