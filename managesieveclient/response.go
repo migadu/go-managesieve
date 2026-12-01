@@ -83,15 +83,30 @@ func (c *Client) parseStatus(line string) (status, code, message string, err err
 		return "", "", "", err
 	}
 
-	// Some deployed servers append plain prose after the quoted OK greeting.
-	// Do not accept a second string or the start of another literal there.
+	// Some deployed servers append plain prose after the quoted OK greeting,
+	// quoting words in it too. A quoted string cannot hide a line end, but a
+	// literal's header ending the line would leave its octets to be read as
+	// the next response: refuse that, and control characters.
 	if rest != "" && rest[0] != ' ' {
 		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 	}
-	if rest = strings.TrimLeft(rest, " "); rest != "" && (status != "OK" || strings.ContainsAny(rest, "\"{\r\n\x00")) {
+	if rest = strings.TrimLeft(rest, " "); rest != "" && (status != "OK" || strings.ContainsAny(rest, "\r\n\x00") || endsInLiteralHeader(rest)) {
 		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 	}
 	return status, code, message, nil
+}
+
+// endsInLiteralHeader reports whether s ends in what could be a literal's
+// header, "{N}" or "{N+}", erring on the side of one: its digits may be
+// missing, and spaces may follow it.
+func endsInLiteralHeader(s string) bool {
+	s = strings.TrimRight(s, " ")
+	i := strings.LastIndexByte(s, '{')
+	if i < 0 || !strings.HasSuffix(s, "}") {
+		return false
+	}
+	digits := strings.TrimSuffix(s[i+1:len(s)-1], "+")
+	return strings.Trim(digits, "0123456789") == ""
 }
 
 // readResponseCode reads a code after its opening parenthesis. RFC 5804 §4
@@ -237,7 +252,11 @@ func (c *Client) literalSize(header string) (int, error) {
 
 // readCapability reads a capability line (RFC 5804 §1.7): a name and an
 // optional value, each a string. A name or a value that is not one is taken
-// as it is, as some servers leave them unquoted.
+// as it is, as some servers leave them unquoted. Some servers send a list,
+// such as NOTIFY's methods, as a quoted string for each item after the first
+// string: the items are joined with a space, as RFC 5804 sends a list in one
+// string, an empty one adding none, and the value they make is bounded by
+// MaxStringSize.
 func (c *Client) readCapability(line string) (name, value string, err error) {
 	line = strings.TrimLeft(line, " ")
 	if line == "" {
@@ -278,8 +297,29 @@ func (c *Client) readCapability(line string) (name, value string, err error) {
 	if value, tail, err = c.readString(rest); err != nil {
 		return "", "", err
 	}
-	if strings.TrimLeft(tail, " ") != "" {
-		return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+	var list strings.Builder
+	list.WriteString(value)
+	for strings.TrimLeft(tail, " ") != "" {
+		if tail[0] != ' ' {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
+		if tail = strings.TrimLeft(tail, " "); !strings.HasPrefix(tail, `"`) {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
+		var item string
+		if item, tail, err = c.readQuoted(tail); err != nil {
+			return "", "", err
+		}
+		if item == "" {
+			continue
+		}
+		if list.Len() > 0 {
+			if list.Len()+1+len(item) > c.maxString {
+				return "", "", fmt.Errorf("managesieveclient: string exceeds the %d-octet limit", c.maxString)
+			}
+			list.WriteByte(' ')
+		}
+		list.WriteString(item)
 	}
-	return name, value, nil
+	return name, list.String(), nil
 }

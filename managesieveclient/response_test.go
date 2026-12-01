@@ -84,6 +84,22 @@ func TestReferralAuthorityCanContainParentheses(t *testing.T) {
 	}
 }
 
+// Some servers run an OK's text on past its string, quoting words in it or
+// putting braces there. The text is read as prose, but for a literal's header
+// at the end of the line, whose octets would follow.
+func TestStatusTextRunsOnPastItsString(t *testing.T) {
+	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK \"Example\" ready, say \"hi\".\r\n",
+		"OK \"done\" see {RFC 5804} \"2.13\"\r\n", "OK (WARNINGS) \"line 1\" {3} \"x\" {5}x\r\n", "OK\r\n")
+	if got := c.Greeting(); got != `OK "Example" ready, say "hi".` {
+		t.Errorf("greeting = %q", got)
+	}
+	for i := range 3 {
+		if err := c.Noop(ctx); err != nil {
+			t.Fatalf("NOOP %d: %v", i+1, err)
+		}
+	}
+}
+
 func TestMalformedStatusFramingClosesTheConnection(t *testing.T) {
 	for _, tc := range []struct{ name, reply string }{
 		{"unclosed nested code", "NO (X-TEST (ARG 3)\r\n"},
@@ -91,6 +107,12 @@ func TestMalformedStatusFramingClosesTheConnection(t *testing.T) {
 		{"oversized literal argument", "NO (X-TEST {5}\r\n"},
 		{"oversized bare message", "NO refused\r\n"},
 		{"second string on OK", "OK \"done\" {3}\r\n"},
+		{"literal after text on OK", "OK \"done\" \"see\" {3+}\r\n"},
+		{"literal and spaces after text on OK", "OK \"done\" see {3}  \r\n"},
+		{"empty literal header after text on OK", "OK \"done\" see {}\r\n"},
+		{"NUL after string on OK", "OK \"done\" a\x00b\r\n"},
+		{"CR after string on OK", "OK \"done\" a\rb\r\n"},
+		{"second string on NO", "NO \"done\" \"more\"\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, ctx, _ := scripted(t, managesieveclient.Options{MaxStringSize: 4}, "OK\r\n", tc.reply)
@@ -126,10 +148,35 @@ func TestCapabilitiesAcceptValidQuotedLiteralAndUnquotedForms(t *testing.T) {
 	}
 }
 
+// Some servers send a capability's list, such as NOTIFY's methods, as a
+// string for each item. Its items are joined with a space, as RFC 5804 sends
+// such a list in one string; an empty string adds none.
+func TestCapabilityWithSeveralValueStrings(t *testing.T) {
+	c, _, _ := scripted(t, managesieveclient.Options{},
+		"\"NOTIFY\" \"mailto\" \"xmpp\"\r\n"+
+			"SIEVE \"fileinto\"  \"vacation\" \"im\\\"port\"  \r\n"+
+			"\"X-LITERAL\" {3}\r\nabc \"def\"\r\n"+
+			"\"X-EMPTY\" \"\" \"x\" \"\"\r\n"+
+			"OK\r\n")
+	want := map[string]string{
+		"NOTIFY":    "mailto xmpp",
+		"SIEVE":     `fileinto vacation im"port`,
+		"X-LITERAL": "abc def",
+		"X-EMPTY":   "x",
+	}
+	if got := c.Capabilities(); !reflect.DeepEqual(got, want) {
+		t.Errorf("capabilities = %q, want %q", got, want)
+	}
+}
+
 func TestMalformedCapabilityFramingClosesTheConnection(t *testing.T) {
 	for _, tc := range []struct{ name, reply string }{
-		{"trailing quoted value", "\"CAP\" \"val\" \"extra\"\r\nOK\r\n"},
+		{"values past the limit together", "\"CAP\" \"ab\" \"cd\"\r\nOK\r\n"},
+		{"missing space between values", "\"CAP\" \"a\"\"b\"\r\nOK\r\n"},
+		{"text after values", "\"CAP\" \"a\" \"b\" c\r\nOK\r\n"},
+		{"unclosed second value", "\"CAP\" \"a\" \"b\r\nOK\r\n"},
 		{"trailing literal after quoted value", "\"CAP\" \"val\" {3}\r\nabc\r\nOK\r\n"},
+		{"trailing literal after values", "\"CAP\" \"a\" \"b\" {3}\r\nabc\r\nOK\r\n"},
 		{"trailing text after literal value", "\"CAP\" {3}\r\nval extra\r\nOK\r\n"},
 		{"missing space between quoted name and value", "\"CAP\"\"val\"\r\nOK\r\n"},
 		{"missing space after literal name", "{3}\r\nCAP\"val\"\r\nOK\r\n"},

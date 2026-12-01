@@ -525,8 +525,8 @@ func TestAFailedReadAfterALiteralFailsTheResponse(t *testing.T) {
 // it, not read on, and the connection is closed.
 func TestALineIsBounded(t *testing.T) {
 	const limit = 1 << 16
-	long := strings.Repeat("x", limit-len(`OK ""`))
-	c, ctx, _ := scripted(t, managesieveclient.Options{MaxLineLength: limit}, "OK\r\n", "OK \""+long+"\"\r\n")
+	long := strings.Repeat("x", limit-len(`OK (X-TEST )`))
+	c, ctx, _ := scripted(t, managesieveclient.Options{MaxLineLength: limit}, "OK\r\n", "OK (X-TEST "+long+")\r\n")
 	if err := c.Noop(ctx); err != nil {
 		t.Errorf("a line at the bound: %v", err)
 	}
@@ -558,6 +558,98 @@ func TestALineIsBounded(t *testing.T) {
 	}
 	if total := <-sent; total >= 64*limit {
 		t.Errorf("read all %d octets of a line without end", total)
+	}
+}
+
+// A quoted string is bounded by MaxStringSize once its escapes are undone,
+// not by MaxLineLength, wherever the server sends one: a capability's value,
+// the reason for a NO, the text of warnings. The line limit keeps its
+// default.
+func TestAQuotedStringIsBoundedByMaxStringSizeNotTheLineLimit(t *testing.T) {
+	extensions := strings.TrimSpace(strings.Repeat("fileinto ", 2000))
+	reason := strings.Repeat(`line 1: "x" is not a command\`, 3000)
+	warning := strings.Repeat("line 2: deprecated; ", 1000)
+	var warnings []string
+	c, ctx, _ := scripted(t, managesieveclient.Options{
+		OnWarning: func(text string) { warnings = append(warnings, text) },
+	}, `"SIEVE" `+quotedLine(extensions)+"OK\r\n",
+		"NO "+quotedLine(reason), "OK (WARNINGS) "+quotedLine(warning), "OK\r\n")
+	if got := c.Capabilities()["SIEVE"]; got != extensions {
+		t.Errorf("SIEVE capability of %d octets, want %d", len(got), len(extensions))
+	}
+	if err := refusal(t, c.PutScript(ctx, "main", "x;"), ""); err.Message != reason {
+		t.Errorf("reason of %d octets, want %d", len(err.Message), len(reason))
+	}
+	if err := c.CheckScript(ctx, "keep;"); err != nil {
+		t.Fatalf("OK (WARNINGS) with a long quoted text: %v", err)
+	}
+	if len(warnings) != 1 || warnings[0] != warning {
+		t.Errorf("warnings = %d, want the one of %d octets", len(warnings), len(warning))
+	}
+	if err := c.Noop(ctx); err != nil {
+		t.Errorf("the next command: %v", err)
+	}
+}
+
+// What is outside quoted strings stays bounded by MaxLineLength, and the
+// quoted strings of a line by MaxStringSize: one past it, quoted strings
+// without end, and text without end are not read to the end of the line.
+func TestALineOfQuotedStringsIsBounded(t *testing.T) {
+	const maxLine, maxString = 1 << 10, 1 << 12
+	for _, tc := range []struct{ name, prefix, unit string }{
+		{"one string without end", `NO "`, "x"},
+		{"one string of escapes without end", `NO "`, `\\`},
+		{"strings without end", `NO (X-TEST `, `"` + strings.Repeat("x", 1000) + `" `},
+		{"empty strings without end", `NO (X-TEST `, `"" `},
+		{"text without end", `NO `, "x"},
+		{"text between strings", `NO (X-TEST "x" `, "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer client.Close()
+			sent := make(chan int, 1)
+			go func() {
+				defer server.Close()
+				server.Write([]byte("OK\r\n"))
+				if _, err := bufio.NewReader(server).ReadString('\n'); err != nil {
+					sent <- 0
+					return
+				}
+				total, _ := server.Write([]byte(tc.prefix))
+				for total < 1<<20 {
+					n, err := server.Write([]byte(strings.Repeat(tc.unit, 64)))
+					total += n
+					if err != nil {
+						break
+					}
+				}
+				sent <- total
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			c, err := managesieveclient.NewClient(ctx, client, managesieveclient.Options{
+				MaxLineLength: maxLine, MaxStringSize: maxString,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Noop(ctx); err == nil {
+				t.Error("a line without end was read")
+			}
+			if total := <-sent; total > maxLine+2*maxString+8<<10 {
+				t.Errorf("read %d octets of a line without end", total)
+			}
+		})
+	}
+}
+
+// A script sent quoted is read however short the line limit.
+func TestGetScriptReadsAQuotedScriptPastTheLineLimit(t *testing.T) {
+	script := strings.Repeat(`"\`, 1<<14)
+	c, ctx, _ := scripted(t, managesieveclient.Options{MaxLineLength: 64, MaxStringSize: len(script)}, "OK\r\n",
+		quotedLine(script)+"OK\r\n")
+	if got, err := c.GetScript(ctx, "quoted"); err != nil || got != script {
+		t.Fatalf("read %d octets, %v; want the %d of the script", len(got), err, len(script))
 	}
 }
 
