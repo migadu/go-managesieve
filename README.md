@@ -114,11 +114,14 @@ in CRLF or, as some servers send it, a bare LF. All the server sends in answer
 to one command, and its greeting, are bounded by `Options.MaxResponseBytes`:
 by default room for the longest script, sent quoted with every octet escaped.
 The client reads no further than that, and fails the command with
-`ErrResponseTooLarge`. The client closes the connection after an I/O or
-framing error or a server `BYE`. A complete `NO` leaves the session usable.
-Set `Options.OnWarning` to receive successful script validation warnings.
-`Options.Debug` traces the exchange and redacts authentication credentials and
-literal content.
+`ErrResponseTooLarge`.
+
+The client closes the connection after an I/O or framing error or a server
+`BYE`. A complete `NO` leaves the session usable. Set `Options.OnWarning` to
+receive successful script validation warnings. `Options.Debug` traces the
+exchange and redacts authentication credentials and literal content. `Quit`
+ends a session: it sends `LOGOUT` and closes the connection without waiting
+for the answer, which `Logout` waits for; `Close` sends nothing.
 
 ## Proxying
 

@@ -378,16 +378,26 @@ func (c *Client) Cmd(ctx context.Context, line string) (string, error) {
 	return response, nil
 }
 
-// Logout sends LOGOUT and expects "OK".
+// Logout sends LOGOUT and expects "OK". Quit ends a session without waiting
+// for it.
 func (c *Client) Logout(ctx context.Context) error {
 	return c.simple(ctx, newCommand("LOGOUT"))
 }
 
-// Quit ends the session: it sends LOGOUT (RFC 5804 §2.3) and closes the
-// connection without reading the server's answer.
+// Quit ends the session: it sends LOGOUT (RFC 5804 §2.3), traced as any
+// command is, and closes the connection without reading the server's answer,
+// so a server slow to answer, or one that never does, holds up nothing. ctx
+// bounds the write. Quit returns the error that kept LOGOUT from being sent,
+// if any; the connection is closed either way. Once the connection is closed,
+// by Close or after an error, Quit sends nothing and returns nil.
 func (c *Client) Quit(ctx context.Context) error {
-	err := c.Logout(ctx)
-	c.Close()
+	if c.err != nil {
+		return nil
+	}
+	err := c.runExchange(ctx, func() error { return c.send(newCommand("LOGOUT")) })
+	if closeErr := c.Close(); err == nil {
+		err = closeErr
+	}
 	return err
 }
 
