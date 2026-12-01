@@ -2,6 +2,7 @@ package managesieveclient_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -197,5 +198,103 @@ func TestResponseLinesEndingInBareLF(t *testing.T) {
 	}
 	if err := c.Noop(ctx); err != nil {
 		t.Errorf("NOOP after a refusal ending in LF: %v", err)
+	}
+}
+
+// Quit sends LOGOUT, traced as any command is, and closes the connection
+// without waiting for the server's answer, which may be slow or never come.
+func TestQuitDoesNotWaitForTheAnswerToLogout(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	received := make(chan string, 2)
+	go func() {
+		server.Write([]byte("OK\r\n"))
+		r := bufio.NewReader(server)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				received <- "closed"
+				return
+			}
+			received <- line
+		}
+	}()
+	var trace bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, err := managesieveclient.NewClient(ctx, client, managesieveclient.Options{Debug: &trace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := c.Quit(ctx); err != nil {
+		t.Errorf("Quit = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Quit took %v, waiting for an answer", elapsed)
+	}
+	if got := <-received; got != "LOGOUT\r\n" {
+		t.Errorf("the server read %q, want LOGOUT", got)
+	}
+	if got := <-received; got != "closed" {
+		t.Errorf("the server read %q, want the connection closed", got)
+	}
+	if want := "S: OK\nC: LOGOUT\n"; trace.String() != want {
+		t.Errorf("trace:\n%s\nwant:\n%s", trace.String(), want)
+	}
+	if err := c.Noop(ctx); err == nil {
+		t.Error("a command after Quit went through")
+	}
+}
+
+// Quit's write is bounded by its context, and the connection is closed
+// whether LOGOUT went or not.
+func TestQuitIsBoundedByItsContext(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	go server.Write([]byte("OK\r\n")) // and nothing more read
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, err := managesieveclient.NewClient(ctx, client, managesieveclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancelShort := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelShort()
+	start := time.Now()
+	if err := c.Quit(short); err == nil {
+		t.Error("Quit = nil, though LOGOUT could not be sent")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("Quit took %v", elapsed)
+	}
+	if !closed(c) {
+		t.Error("the connection was left open")
+	}
+}
+
+// Quit after the connection is closed, by Close or after an error, sends
+// nothing and reports nothing.
+func TestQuitAfterTheConnectionIsClosed(t *testing.T) {
+	c, ctx, _ := scripted(t, managesieveclient.Options{}, "OK\r\n")
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Quit(ctx); err != nil {
+		t.Errorf("Quit after Close = %v", err)
+	}
+
+	c, ctx, sent := scripted(t, managesieveclient.Options{}, "OK\r\n", "BYE\r\n", "OK\r\n")
+	if err := c.Noop(ctx); err == nil {
+		t.Fatal("NOOP answered BYE went through")
+	}
+	<-sent
+	if err := c.Quit(ctx); err != nil {
+		t.Errorf("Quit after BYE = %v", err)
+	}
+	select {
+	case command := <-sent:
+		t.Errorf("the server read %q after BYE", command)
+	case <-time.After(50 * time.Millisecond):
 	}
 }

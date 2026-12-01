@@ -383,6 +383,14 @@ func (c *Client) Logout(ctx context.Context) error {
 	return c.simple(ctx, newCommand("LOGOUT"))
 }
 
+// Quit ends the session: it sends LOGOUT (RFC 5804 §2.3) and closes the
+// connection without reading the server's answer.
+func (c *Client) Quit(ctx context.Context) error {
+	err := c.Logout(ctx)
+	c.Close()
+	return err
+}
+
 // --- internal helpers ---
 
 // do runs exchange, one command and its answer, bounded by ctx. Any failure
