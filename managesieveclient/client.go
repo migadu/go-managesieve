@@ -263,7 +263,10 @@ func (c *Client) Greeting() string { return c.greeting }
 
 // Capabilities returns the capabilities advertised in the most recent
 // greeting/CAPABILITY block, keyed by upper-cased name (e.g. "SIEVE", "SASL",
-// "IMPLEMENTATION"). Valueless capabilities (e.g. "STARTTLS") map to "".
+// "IMPLEMENTATION"). Valueless capabilities (e.g. "STARTTLS") map to "". A
+// capability sent with a string for each item of its list, as some servers
+// send NOTIFY's methods, maps to the items joined with a space, as RFC 5804
+// sends them in one string.
 func (c *Client) Capabilities() map[string]string {
 	out := make(map[string]string, len(c.caps))
 	for k, v := range c.caps {

@@ -237,7 +237,11 @@ func (c *Client) literalSize(header string) (int, error) {
 
 // readCapability reads a capability line (RFC 5804 §1.7): a name and an
 // optional value, each a string. A name or a value that is not one is taken
-// as it is, as some servers leave them unquoted.
+// as it is, as some servers leave them unquoted. Some servers send a list,
+// such as NOTIFY's methods, as a quoted string for each item after the first
+// string: the items are joined with a space, as RFC 5804 sends a list in one
+// string, an empty one adding none, and the value they make is bounded by
+// MaxStringSize.
 func (c *Client) readCapability(line string) (name, value string, err error) {
 	line = strings.TrimLeft(line, " ")
 	if line == "" {
@@ -278,8 +282,29 @@ func (c *Client) readCapability(line string) (name, value string, err error) {
 	if value, tail, err = c.readString(rest); err != nil {
 		return "", "", err
 	}
-	if strings.TrimLeft(tail, " ") != "" {
-		return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+	var list strings.Builder
+	list.WriteString(value)
+	for strings.TrimLeft(tail, " ") != "" {
+		if tail[0] != ' ' {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
+		if tail = strings.TrimLeft(tail, " "); !strings.HasPrefix(tail, `"`) {
+			return "", "", fmt.Errorf("managesieveclient: malformed capability %q", line)
+		}
+		var item string
+		if item, tail, err = c.readQuoted(tail); err != nil {
+			return "", "", err
+		}
+		if item == "" {
+			continue
+		}
+		if list.Len() > 0 {
+			if list.Len()+1+len(item) > c.maxString {
+				return "", "", fmt.Errorf("managesieveclient: string exceeds the %d-octet limit", c.maxString)
+			}
+			list.WriteByte(' ')
+		}
+		list.WriteString(item)
 	}
-	return name, value, nil
+	return name, list.String(), nil
 }
