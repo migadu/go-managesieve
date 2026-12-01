@@ -69,9 +69,12 @@ func (c *Client) parseStatus(line string) (status, code, message string, err err
 	}
 
 	// The bundled server and other deployments can send bare diagnostics.
-	// Keep treating a leading quote or brace as protocol framing.
+	// Keep treating a leading quote or brace as protocol framing. RFC 5804
+	// has the text be one string: bare text ending in a literal's header is
+	// none, and whether the literal's octets follow cannot be told. Refuse
+	// it, so that they are not read as the next response.
 	if !startsString(rest) {
-		if strings.ContainsAny(rest, "\r\n\x00") || strings.HasPrefix(rest, ")") || strings.HasPrefix(rest, "\t") {
+		if strings.ContainsAny(rest, "\r\n\x00") || strings.HasPrefix(rest, ")") || strings.HasPrefix(rest, "\t") || endsInLiteralHeader(rest) {
 			return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 		}
 		if len(rest) > c.maxString {
@@ -92,6 +95,19 @@ func (c *Client) parseStatus(line string) (status, code, message string, err err
 		return "", "", "", fmt.Errorf("managesieveclient: malformed response %q", line)
 	}
 	return status, code, message, nil
+}
+
+// endsInLiteralHeader reports whether s ends in what could be a literal's
+// header, "{N}" or "{N+}", erring on the side of one: its digits may be
+// missing, and spaces may follow it.
+func endsInLiteralHeader(s string) bool {
+	s = strings.TrimRight(s, " ")
+	i := strings.LastIndexByte(s, '{')
+	if i < 0 || !strings.HasSuffix(s, "}") {
+		return false
+	}
+	digits := strings.TrimSuffix(s[i+1:len(s)-1], "+")
+	return strings.Trim(digits, "0123456789") == ""
 }
 
 // readResponseCode reads a code after its opening parenthesis. RFC 5804 §4
