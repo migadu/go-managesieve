@@ -7,11 +7,13 @@ import (
 	"io"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/migadu/go-managesieve/managesieve"
 	"github.com/migadu/go-managesieve/managesieveclient"
 )
 
@@ -102,18 +104,18 @@ func TestContextCancellationInterruptsReadAndClosesConnection(t *testing.T) {
 	}
 }
 
-func TestResponseLineRequiresCRLF(t *testing.T) {
+// A line ends in LF, with or without a CR before it. One the server does not
+// end is no line.
+func TestResponseLineRequiresALineEnd(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		reply     string
 		readError error
 		wantError error
-		wantText  string
 	}{
 		{name: "EOF", reply: "OK", readError: io.EOF, wantError: io.ErrUnexpectedEOF},
 		{name: "EOF after CR", reply: "OK\r", readError: io.EOF, wantError: io.ErrUnexpectedEOF},
 		{name: "read deadline", reply: "OK", readError: os.ErrDeadlineExceeded, wantError: os.ErrDeadlineExceeded},
-		{name: "bare LF", reply: "OK\n", wantText: "missing CRLF"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -129,11 +131,8 @@ func TestResponseLineRequiresCRLF(t *testing.T) {
 			if first == nil {
 				t.Fatal("NOOP accepted an incomplete response line")
 			}
-			if test.wantError != nil && !errors.Is(first, test.wantError) {
+			if !errors.Is(first, test.wantError) {
 				t.Errorf("NOOP = %v, want %v", first, test.wantError)
-			}
-			if test.wantText != "" && !strings.Contains(first.Error(), test.wantText) {
-				t.Errorf("NOOP = %v, want %q", first, test.wantText)
 			}
 			if err := c.Noop(ctx); !errors.Is(err, first) {
 				t.Errorf("next NOOP = %v, want the terminal read error", err)
@@ -142,15 +141,61 @@ func TestResponseLineRequiresCRLF(t *testing.T) {
 	}
 }
 
-func TestResponseLineAtLimitWithSplitCRLF(t *testing.T) {
+// A line of MaxLineLength octets is read whatever its line end and however
+// the reads split it.
+func TestResponseLineAtLimitWithSplitLineEnd(t *testing.T) {
 	const limit = 4095
 	line := `OK (X-TEST ` + strings.Repeat("x", limit-len(`OK (X-TEST )`)) + `)`
 	ctx := context.Background()
-	c, err := managesieveclient.NewClient(ctx, &readsConn{reads: []any{"OK\r\n", line + "\r", "\n"}}, managesieveclient.Options{MaxLineLength: limit})
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name  string
+		reads []any
+	}{
+		{"split CRLF", []any{line + "\r", "\n"}},
+		{"LF", []any{line + "\n"}},
+		{"LF read apart", []any{line, "\n"}},
+	} {
+		c, err := managesieveclient.NewClient(ctx, &readsConn{reads: append([]any{"OK\r\n"}, tc.reads...)}, managesieveclient.Options{MaxLineLength: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Noop(ctx); err != nil {
+			t.Errorf("NOOP at the limit, %s: %v", tc.name, err)
+		}
+	}
+}
+
+// Servers built on line-oriented libraries end their lines with a bare LF.
+// Such lines are read as lines ending in CRLF are, and so are the octets of a
+// literal after them.
+func TestResponseLinesEndingInBareLF(t *testing.T) {
+	c, ctx, _ := scripted(t, managesieveclient.Options{},
+		"\"IMPLEMENTATION\" \"Example\"\n\"NOTIFY\" {11}\nxmpp mailto\n\"SIEVE\" \"fileinto\"\r\nOK \"ready\"\n",
+		"\"main\" ACTIVE\n\"other\"\nOK\n",
+		"{12}\nkeep;\r\nstop;\nOK\n",
+		"\"keep;\"\nOK\r\n",
+		"NO (NONEXISTENT) {7}\nmissing\n",
+		"OK\n")
+	want := map[string]string{"IMPLEMENTATION": "Example", "NOTIFY": "xmpp mailto", "SIEVE": "fileinto"}
+	if got := c.Capabilities(); !reflect.DeepEqual(got, want) {
+		t.Errorf("capabilities = %q, want %q", got, want)
+	}
+	if got := c.Greeting(); got != `OK "ready"` {
+		t.Errorf("greeting = %q", got)
+	}
+	scripts, err := c.ListScripts(ctx)
+	if want := []managesieve.ScriptInfo{{Name: "main", Active: true}, {Name: "other"}}; err != nil || !reflect.DeepEqual(scripts, want) {
+		t.Fatalf("listed %+v, %v; want %+v", scripts, err, want)
+	}
+	for _, want := range []string{"keep;\r\nstop;", "keep;"} {
+		if got, err := c.GetScript(ctx, "main"); err != nil || got != want {
+			t.Fatalf("read %q, %v; want %q", got, err, want)
+		}
+	}
+	if _, err := c.GetScript(ctx, "missing"); refusal(t, err, "NONEXISTENT").Message != "missing" {
+		t.Errorf("refusal = %v", err)
 	}
 	if err := c.Noop(ctx); err != nil {
-		t.Errorf("NOOP at the limit with split CRLF: %v", err)
+		t.Errorf("NOOP after a refusal ending in LF: %v", err)
 	}
 }
